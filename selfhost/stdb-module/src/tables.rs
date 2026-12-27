@@ -1,0 +1,190 @@
+use spacetimedb::ScheduleAt;
+
+#[allow(unused_imports)]
+use crate::reducers::run_scheduled_loop;
+
+#[spacetimedb::table(accessor = config_entry, public)]
+#[derive(Debug, Clone)]
+pub struct ConfigEntry {
+    #[primary_key]
+    pub key: String,
+    pub value_json: String,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = env_secret, public)]
+#[derive(Debug, Clone)]
+pub struct EnvSecret {
+    #[primary_key]
+    pub key: String,
+    pub value: String,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = login_entry, public)]
+#[derive(Debug, Clone)]
+pub struct LoginEntry {
+    #[primary_key]
+    pub name: String,
+    pub payload_json: String,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = sandbox, public)]
+#[derive(Debug, Clone)]
+pub struct Sandbox {
+    #[primary_key]
+    pub thread_id: String,
+    #[unique]
+    pub sandbox_name: String,
+    #[unique]
+    pub store_id: String,
+    pub core_port: u16,
+    pub core_url: String,
+    pub core_token: String,
+    pub session_id: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub environment_id: Option<String>,
+    pub secrets_json: Option<String>,
+    pub allow_mac: bool,
+    pub gpu_attached: bool,
+    /// `"running" | "stopped"`
+    pub desired_state: String,
+    /// `"running" | "stopped" | "missing"`
+    pub actual_state: String,
+    pub generation: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = history_chunk, public)]
+#[derive(Debug, Clone)]
+pub struct HistoryChunk {
+    /// `"<store_id>/<session_id>/<first:020>-<last:020>.jsonl.gz"`
+    #[primary_key]
+    pub chunk_key: String,
+    #[index(btree)]
+    pub store_id: String,
+    #[index(btree)]
+    pub session_id: String,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub gzip_bytes: Vec<u8>,
+    pub created_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = relay_message, public)]
+#[derive(Debug, Clone)]
+pub struct RelayMessage {
+    #[primary_key]
+    #[auto_inc]
+    pub id: u64,
+    pub from_thread_id: String,
+    #[index(btree)]
+    pub to_thread_id: String,
+    pub request_id: String,
+    pub action: String,
+    pub payload_json: String,
+    /// `"pending" | "delivered" | "failed" | "gone"`
+    pub status: String,
+    pub error: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = automation_loop, public)]
+#[derive(Debug, Clone)]
+pub struct AutomationLoop {
+    #[primary_key]
+    pub loop_id: String,
+    #[index(btree)]
+    pub project_id: String,
+    pub name: String,
+    pub schedule_json: String,
+    pub payload_json: String,
+    pub interval_secs: u64,
+    pub paused: bool,
+    pub last_run_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = loop_schedule, scheduled(run_scheduled_loop))]
+#[derive(Debug, Clone)]
+pub struct LoopSchedule {
+    #[primary_key]
+    #[auto_inc]
+    pub scheduled_id: u64,
+    pub scheduled_at: ScheduleAt,
+    #[index(btree)]
+    pub loop_id: String,
+}
+
+#[spacetimedb::table(accessor = loop_run_outbox, public)]
+#[derive(Debug, Clone)]
+pub struct LoopRunOutbox {
+    #[primary_key]
+    #[auto_inc]
+    pub id: u64,
+    #[index(btree)]
+    pub loop_id: String,
+    pub fired_at_ms: i64,
+    /// `"pending" | "dispatched" | "done" | "failed"`
+    pub status: String,
+    pub result_json: Option<String>,
+}
+
+#[spacetimedb::table(accessor = diagnostic_log, public)]
+#[derive(Debug, Clone)]
+pub struct DiagnosticLog {
+    #[primary_key]
+    #[auto_inc]
+    pub id: u64,
+    #[index(btree)]
+    pub store_id: String,
+    pub kind: String,
+    pub payload_json: String,
+    pub created_at_ms: i64,
+}
+
+// Phase-2-ready tables (declared now so Phase 2 requires no migration).
+
+#[spacetimedb::table(accessor = project, public)]
+#[derive(Debug, Clone)]
+pub struct Project {
+    #[primary_key]
+    pub id: String,
+    pub name: String,
+    pub repo_url: Option<String>,
+    pub default_branch: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = thread_row, public)]
+#[derive(Debug, Clone)]
+pub struct ThreadRow {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub project_id: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub parent_thread_id: Option<String>,
+    pub sandbox_thread_id: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = thread_event, public)]
+#[derive(Debug, Clone)]
+pub struct ThreadEvent {
+    #[primary_key]
+    #[auto_inc]
+    pub id: u64,
+    #[index(btree)]
+    pub thread_id: String,
+    pub sequence: u64,
+    pub kind: String,
+    pub payload_json: String,
+    pub created_at_ms: i64,
+}

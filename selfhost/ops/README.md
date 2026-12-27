@@ -1,10 +1,25 @@
-# Self-Hosted Cloudroom on OverkillMcGee (Zero Docker, Incus + Tailscale)
+# Self-Hosted Cloudroom on OverkillMcGee (Zero Docker, SpacetimeDB + Rust Bridge + Incus)
 
-Runbook for rebuilding a fresh Ubuntu 24.04 host with **Incus** (preferred over LXD), **Tailscale**, and internal **YunoHost** coexistence.
+Runbook for rebuilding a fresh Ubuntu 24.04 host with **SpacetimeDB**, the pure-Rust **`cloudroom-stdb-bridge`** control plane, **Incus** (preferred over LXD), **Tailscale**, and internal **YunoHost** coexistence.
+
+## Architecture Overview
+
+```text
+Tailnet (HTTPS via tailscale serve)
+  └── cloudroom-gui.service (127.0.0.1:39886, optional Node.js UI server)
+        └── cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge, pure Rust)
+              ├── SpacetimeDB (127.0.0.1:3000, db=cloudroom, loopback only)
+              ├── Incus/LXD Unix socket (core.https_address unset, :8443 closed)
+              └── Sandboxes on cloudroom-br0 (10.244.0.1/24, ACL-isolated)
+                    └── Core callbacks -> http://10.244.0.1:9860/api/core
+```
+
+**No Docker. No Node.js required for the control plane.**
 
 ## Security Invariants
 
 - **Zero Docker** anywhere in the Cloudroom stack.
+- **SpacetimeDB loopback-only**: `spacetimedb.service` binds strictly to `127.0.0.1:3000` with `IPAddressDeny=any` / `IPAddressAllow=localhost`. Never expose `:3000` on LAN, WAN, tailnet, or `cloudroom-br0`.
 - **Unix-socket-only Incus/LXD**: `core.https_address` must remain unset so port `:8443` is never exposed.
 - **No `tailscale funnel`**: use `tailscale serve --bg` so access stays private to your tailnet.
 - **Sandbox isolation**: `cloudroom-br0` (`10.244.0.1/24`) + `cloudroom-sandbox-acl` block container-to-container traffic, RFC1918/LAN/YunoHost ranges, link-local, Tailscale CGNAT (`100.64.0.0/10`), and every host gateway port except DNS (`53`) and control-plane callback (`9860`).
@@ -14,18 +29,19 @@ Runbook for rebuilding a fresh Ubuntu 24.04 host with **Incus** (preferred over 
 
 ## Prerequisites (Fresh Ubuntu 24.04 Host)
 
-1. Install **Incus** (or LXD), **Tailscale**, **Node.js 24**, and `python3`:
+1. Install **Incus** (or LXD), **Tailscale**, **SpacetimeDB CLI**, and `python3` (plus **Node.js 24** only if hosting `cloudroom-gui.service` on this box):
    - `sudo incus admin init` (choose a local `dir`, `zfs`, or `btrfs` storage pool; do **not** enable network/clustering listen addresses).
    - Confirm `sudo incus config get core.https_address` is empty.
+   - Install SpacetimeDB: `curl -sSf https://install.spacetimedb.com | sh`
 2. Join Tailscale and enable MagicDNS + HTTPS certificates in the Tailscale admin console:
    - `sudo tailscale up`
-3. Clone this repository on the `refactor/selfhosted-lxc` branch (e.g. `/opt/cloudroom`).
+3. Clone this repository on the `refactor/stdb-control-plane` branch (e.g. `/opt/cloudroom`).
 
 ---
 
 ## Path A: Zero-Shim Single Core (Fastest, One Trusted User)
 
-No control plane or per-thread containers required. Every thread shares one VM/LXC container running Cloudroom Core.
+No SpacetimeDB, control plane, or per-thread containers required. Every thread shares one VM/LXC container running Cloudroom Core.
 
 1. Install Core directly on the target Ubuntu 24.04 host/container:
    ```bash
@@ -44,9 +60,9 @@ No control plane or per-thread containers required. Every thread shares one VM/L
 
 ---
 
-## Path B: Full LXC Per-Thread Sandboxes (`selfhost/`)
+## Path B: SpacetimeDB + Rust Bridge + CoW LXC Sandboxes (`selfhost/`)
 
-Each Cloud thread clones the golden `cloudroom-sandbox` template via CoW with isolated networking, zero `cloudroom.dev` dependency, and zero manual browser OAuth.
+Each Cloud thread clones the golden `cloudroom-sandbox` template via CoW with isolated networking, SpacetimeDB-backed state, zero `cloudroom.dev` dependency, and zero manual browser OAuth.
 
 ### 1. Create isolated bridge, ACL, and profile
 
@@ -72,23 +88,47 @@ sudo bash selfhost/ops/build-sandbox-template.sh --core-bin core/target/release/
 sudo bash selfhost/ops/build-sandbox-template.sh --gpu
 ```
 
-This creates and stops `cloudroom-sandbox` with Node 24, `cloudroom` + `cloudroom-agent` (no sudo, primary group only), `/etc/cloudroom/storage.json`, and `/etc/cloudroom/core.env.template` ready for per-clone injection.
+This creates and stops `cloudroom-sandbox` with Node 24, `cloudroom` + `cloudroom-agent` (no sudo, primary group only), `/etc/cloudroom/storage.json`, and `/etc/cloudroom/core.env.template` pointing at `http://10.244.0.1:9860/api/core`.
 
-### 3. Build `gui/apps/server` and provision host systemd services
+### 3. Build `cloudroom-stdb-bridge` and provision host systemd services
 
-Build `gui/apps/server` (outside quiet hours, using `heavy` if running locally on a shared box), then run:
+Build `cloudroom-stdb-bridge` (outside quiet hours, using `heavy` if running locally on a shared box), and optionally build `gui/apps/server` if running the GUI on the same host. Then run:
 
 ```bash
-sudo bash selfhost/ops/setup-host.sh
+# Install prebuilt binary + services + publish SpacetimeDB module:
+sudo bash selfhost/ops/setup-host.sh --publish-stdb
+
+# Or build selfhost/target/release/cloudroom-stdb-bridge as part of setup:
+sudo bash selfhost/ops/setup-host.sh --build --publish-stdb
+```
+
+Dry-run anytime without mutating the host:
+```bash
+bash selfhost/ops/setup-host.sh --dry-run
 ```
 
 What it configures:
+- Copies `selfhost/target/release/cloudroom-stdb-bridge` to `/usr/local/bin/cloudroom-stdb-bridge` (no Node.js required for the control plane).
 - Unsets `core.https_address` so `:8443` stays closed.
 - Creates dedicated `cloudroom-ctrl` user with only the `incus-admin` (or `lxd`) supplementary group.
-- Generates `/etc/cloudroom-selfhost/control-plane.env` and `/etc/cloudroom-selfhost/gui.env` (mode `0640`, tokens preserved on re-runs).
-- Sets `CLOUDROOM_WEBSITE_URL=http://127.0.0.1:9860`, `CLOUDROOM_SELFHOST_BOOTSTRAP=1`, `ROOM_APP_URL=https://<host>.ts.net`, and `CLOUDROOM_TELEMETRY=false`.
-- Installs and starts `cloudroom-control-plane.service` and `cloudroom-gui.service`.
+- Creates `/var/lib/cloudroom-stdb` (`0700`) for SpacetimeDB persistent data.
+- Generates `/etc/cloudroom-selfhost/control-plane.env` (mode `0640`, tokens preserved on re-runs) with `SPACETIMEDB_URL=http://127.0.0.1:3000`, `SPACETIMEDB_DB=cloudroom`, optional `SPACETIMEDB_TOKEN=`, `CLOUDROOM_CONTROL_PLANE_*`, `CLOUDROOM_SANDBOX_*`, and `CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN`.
+- Generates `/etc/cloudroom-selfhost/gui.env` when Node.js >= 22.18.0 is installed.
+- Installs and enables `spacetimedb.service`, `cloudroom-control-plane.service`, and (if Node.js is present) `cloudroom-gui.service`.
 - Runs `tailscale serve --bg http://127.0.0.1:39886` (never `tailscale funnel`).
+
+To publish or update the SpacetimeDB module manually:
+```bash
+spacetime publish --server http://127.0.0.1:3000 cloudroom --project-path /opt/cloudroom/selfhost/stdb-module
+```
+
+---
+
+## Strangler-Fig Roadmap
+
+- **Phase 1 (Complete)**: SpacetimeDB schema/reducers (`selfhost/stdb-module/`), pure-Rust Incus/LXD driver (`selfhost/lxc-driver/`), pure-Rust compatibility bridge (`selfhost/stdb-bridge/` → `/usr/local/bin/cloudroom-stdb-bridge`), and zero-Node control-plane provisioning (`selfhost/ops/`).
+- **Phase 2 (Next)**: Connect `gui/` clients directly to SpacetimeDB subscriptions for thread/sandbox status and live event streams while keeping `cloudroom-stdb-bridge` serving Core callbacks (`10.244.0.1:9860/api/core`) and legacy HTTP endpoints.
+- **Phase 3 (Unshimming)**: Move remaining `gui/` mutations and auth/bootstrap flows directly onto SpacetimeDB reducers, shrinking `cloudroom-stdb-bridge` down to an internal LXC reconciler + Core relay daemon.
 
 ---
 
@@ -99,19 +139,25 @@ What it configures:
    sudo incus config get core.https_address   # must be empty
    ss -tlnp | grep ':8443' || echo "OK: 8443 closed"
    ```
-2. **Services healthy**:
+2. **SpacetimeDB bound strictly to loopback**:
    ```bash
-   systemctl status cloudroom-control-plane cloudroom-gui --no-pager
+   ss -tlnp | grep ':3000'   # must show 127.0.0.1:3000 only, never 0.0.0.0 or [::]
+   curl -fsS http://127.0.0.1:3000/v1/ping
+   ```
+3. **Services healthy**:
+   ```bash
+   systemctl status spacetimedb cloudroom-control-plane cloudroom-gui --no-pager
    curl -fsS http://127.0.0.1:9860/health
    tailscale serve status
    ```
-3. **Sandbox ACL isolation** (from a test clone on `cloudroom-sandbox`):
+4. **Sandbox ACL isolation** (from a test clone on `cloudroom-sandbox`):
    - Outbound internet works: `curl -I https://example.com`
    - Control-plane callback works: `curl -fsS http://10.244.0.1:9860/health`
+   - SpacetimeDB blocked from sandboxes: `nc -zv -w2 10.244.0.1 3000` fails
    - Host gateway SSH/GUI blocked: `nc -zv -w2 10.244.0.1 22` and `nc -zv -w2 10.244.0.1 39886` fail
    - Sibling container & YunoHost bridge/LAN IPs blocked: `nc -zv -w2 <other-ip> 443` fails
-4. **YunoHost coexistence**:
+5. **YunoHost coexistence**:
    - Keep YunoHost on its own bridge/IP range and expose it internally via Tailscale only.
    - Because `cloudroom-sandbox-acl` rejects all RFC1918 + Tailscale CGNAT (`100.64.0.0/10`) destinations, sandboxes cannot reach YunoHost even while both run on the same host.
-5. **Host firewall**:
-   - Permit TCP `9860` only on `lo` and `cloudroom-br0`; never expose `9860` or `39886` on WAN.
+6. **Host firewall**:
+   - Permit TCP `9860` only on `lo` and `cloudroom-br0`; never expose `3000`, `9860`, or `39886` on WAN.

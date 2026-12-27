@@ -1,0 +1,1267 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use cloudroom_lxc_driver::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Howard Hinnant civil-from-days conversion to ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+pub fn unix_ms_to_iso8601(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let second = sod % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("chunk_exists: {0}")]
+    ChunkExists(String),
+    #[error("http error talking to SpacetimeDB: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("SpacetimeDB returned status {status}: {body}")]
+    Remote { status: u16, body: String },
+    #[error("SpacetimeDB response decode error: {0}")]
+    Decode(String),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SandboxRecord {
+    pub thread_id: String,
+    pub sandbox_name: String,
+    pub store_id: String,
+    pub core_port: u16,
+    pub core_url: String,
+    pub core_token: String,
+    pub session_id: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub environment_id: Option<String>,
+    pub secrets: Option<Vec<String>>,
+    pub allow_mac: bool,
+    pub gpu_attached: bool,
+    pub desired_state: String,
+    pub actual_state: String,
+    pub generation: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HistoryChunk {
+    pub chunk_key: String,
+    pub store_id: String,
+    pub session_id: String,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub gzip_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LoopRecord {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub schedule: Map<String, Value>,
+    pub payload: Map<String, Value>,
+    pub interval_secs: Option<u64>,
+    pub paused: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_run_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LoopOutboxItem {
+    pub id: u64,
+    pub loop_id: String,
+    pub payload_json: String,
+    pub status: String,
+    pub result_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelayMessageRecord {
+    pub id: u64,
+    pub from_thread_id: String,
+    pub to_thread_id: String,
+    pub request_id: String,
+    pub action: String,
+    pub payload_json: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+pub trait StateStore: Send + Sync {
+    fn get_config(&self, key: &str) -> BoxFuture<'_, Result<Option<String>, StoreError>>;
+    fn set_config(&self, key: &str, value_json: &str) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_env_secrets(&self) -> BoxFuture<'_, Result<BTreeMap<String, String>, StoreError>>;
+    fn set_env_secret(&self, key: &str, value: &str) -> BoxFuture<'_, Result<(), StoreError>>;
+    fn delete_env_secret(&self, key: &str) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_logins(&self) -> BoxFuture<'_, Result<BTreeMap<String, Value>, StoreError>>;
+    fn set_login(&self, name: &str, payload_json: &str) -> BoxFuture<'_, Result<(), StoreError>>;
+    fn delete_login(&self, name: &str) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_sandboxes(&self) -> BoxFuture<'_, Result<Vec<SandboxRecord>, StoreError>>;
+    fn get_sandbox(&self, thread_id: &str) -> BoxFuture<'_, Result<Option<SandboxRecord>, StoreError>>;
+    fn get_sandbox_by_store(
+        &self,
+        store_id: &str,
+    ) -> BoxFuture<'_, Result<Option<SandboxRecord>, StoreError>>;
+    fn list_children(&self, parent_thread_id: &str) -> BoxFuture<'_, Result<Vec<SandboxRecord>, StoreError>>;
+    fn upsert_sandbox(&self, record: SandboxRecord) -> BoxFuture<'_, Result<SandboxRecord, StoreError>>;
+    fn update_sandbox_state(
+        &self,
+        thread_id: &str,
+        desired_state: &str,
+        actual_state: &str,
+        session_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+    fn delete_sandbox(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, StoreError>>;
+
+    fn put_history_chunk(
+        &self,
+        chunk: HistoryChunk,
+        if_none_match_star: bool,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+    fn list_history_chunks(
+        &self,
+        store_id: &str,
+        session_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<HistoryChunk>, StoreError>>;
+
+    fn enqueue_relay(
+        &self,
+        from_thread_id: &str,
+        to_thread_id: &str,
+        request_id: &str,
+        action: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<Option<u64>, StoreError>>;
+    fn ack_relay(
+        &self,
+        id: u64,
+        status: &str,
+        error: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_loops(&self) -> BoxFuture<'_, Result<Vec<LoopRecord>, StoreError>>;
+    fn get_loop(&self, loop_id: &str) -> BoxFuture<'_, Result<Option<LoopRecord>, StoreError>>;
+    fn upsert_loop(&self, record: LoopRecord) -> BoxFuture<'_, Result<LoopRecord, StoreError>>;
+    fn delete_loop(&self, loop_id: &str) -> BoxFuture<'_, Result<bool, StoreError>>;
+
+    fn list_pending_loop_runs(&self) -> BoxFuture<'_, Result<Vec<LoopOutboxItem>, StoreError>>;
+    fn ack_loop_run(
+        &self,
+        id: u64,
+        status: &str,
+        result_json: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn append_diagnostic(
+        &self,
+        store_id: &str,
+        kind: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+}
+
+/// Encode an `Option<T>` using SpacetimeDB SATS-JSON tagged-sum representation.
+pub fn sats_opt<T: Serialize>(value: Option<T>) -> Value {
+    match value {
+        Some(v) => json!({ "some": v }),
+        None => json!({ "none": [] }),
+    }
+}
+
+/// Decode a SpacetimeDB SATS-JSON `Option<T>` (`{"some": v}` / `{"none": []}` / `null`).
+pub fn parse_sats_opt(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Null => None,
+        Value::Object(map) => {
+            if let Some(inner) = map.get("some") {
+                Some(inner)
+            } else if map.contains_key("none") {
+                None
+            } else {
+                Some(value)
+            }
+        }
+        other => Some(other),
+    }
+}
+
+pub fn parse_sats_bytes(value: &Value) -> Result<Vec<u8>, StoreError> {
+    match value {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let b = item
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| StoreError::Decode(format!("invalid byte element: {item}")))?;
+                out.push(b);
+            }
+            Ok(out)
+        }
+        Value::String(s) => {
+            if let Some(hex_str) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                hex::decode(hex_str)
+                    .map_err(|e| StoreError::Decode(format!("invalid hex bytes: {e}")))
+            } else {
+                BASE64_STANDARD
+                    .decode(s)
+                    .map_err(|e| StoreError::Decode(format!("invalid base64 bytes: {e}")))
+            }
+        }
+        other => Err(StoreError::Decode(format!(
+            "unexpected byte array encoding: {other}"
+        ))),
+    }
+}
+
+/// Escape single quotes for SpacetimeDB SQL string literals.
+pub fn sql_escape(input: &str) -> String {
+    input.replace('\'', "''")
+}
+
+pub fn sql_quote(input: &str) -> String {
+    format!("'{}'", sql_escape(input))
+}
+
+fn parse_sql_rows(body: &Value) -> Result<Vec<HashMap<String, Value>>, StoreError> {
+    let results = body
+        .as_array()
+        .ok_or_else(|| StoreError::Decode("expected array of SQL statement results".to_owned()))?;
+    let Some(first) = results.first() else {
+        return Ok(Vec::new());
+    };
+    let elements = first
+        .pointer("/schema/elements")
+        .and_then(Value::as_array)
+        .ok_or_else(|| StoreError::Decode("missing schema.elements in SQL result".to_owned()))?;
+    let col_names: Vec<String> = elements
+        .iter()
+        .enumerate()
+        .map(|(idx, el)| {
+            let raw = el.get("name").unwrap_or(&Value::Null);
+            parse_sats_opt(raw)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("col_{idx}"))
+        })
+        .collect();
+    let rows = first
+        .get("rows")
+        .and_then(Value::as_array)
+        .ok_or_else(|| StoreError::Decode("missing rows array in SQL result".to_owned()))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cells = row
+            .as_array()
+            .ok_or_else(|| StoreError::Decode("expected SQL row to be an array".to_owned()))?;
+        let mut map = HashMap::with_capacity(col_names.len());
+        for (idx, name) in col_names.iter().enumerate() {
+            let val = cells.get(idx).cloned().unwrap_or(Value::Null);
+            map.insert(name.clone(), val);
+        }
+        out.push(map);
+    }
+    Ok(out)
+}
+
+fn row_str(row: &HashMap<String, Value>, key: &str) -> Option<String> {
+    row.get(key)
+        .and_then(parse_sats_opt)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn row_u64(row: &HashMap<String, Value>, key: &str) -> Option<u64> {
+    row.get(key).and_then(parse_sats_opt).and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
+fn row_i64(row: &HashMap<String, Value>, key: &str) -> Option<i64> {
+    row.get(key).and_then(parse_sats_opt).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
+fn row_bool(row: &HashMap<String, Value>, key: &str) -> Option<bool> {
+    row.get(key).and_then(parse_sats_opt).and_then(Value::as_bool)
+}
+
+fn parse_secrets_json(raw: Option<String>) -> Option<Vec<String>> {
+    let raw = raw?;
+    if raw.trim().is_empty() || raw.trim() == "null" {
+        return None;
+    }
+    serde_json::from_str::<Option<Vec<String>>>(&raw)
+        .ok()
+        .flatten()
+}
+
+fn row_to_sandbox(row: &HashMap<String, Value>) -> Result<SandboxRecord, StoreError> {
+    let thread_id = row_str(row, "thread_id")
+        .ok_or_else(|| StoreError::Decode("sandbox row missing thread_id".to_owned()))?;
+    let sandbox_name = row_str(row, "sandbox_name")
+        .ok_or_else(|| StoreError::Decode("sandbox row missing sandbox_name".to_owned()))?;
+    let store_id = row_str(row, "store_id")
+        .ok_or_else(|| StoreError::Decode("sandbox row missing store_id".to_owned()))?;
+    let core_port = row_u64(row, "core_port")
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| StoreError::Decode("sandbox row missing valid core_port".to_owned()))?;
+    let core_url = row_str(row, "core_url")
+        .unwrap_or_else(|| format!("http://127.0.0.1:{core_port}"));
+    let core_token = row_str(row, "core_token")
+        .ok_or_else(|| StoreError::Decode("sandbox row missing core_token".to_owned()))?;
+    let session_id = row_str(row, "session_id").filter(|s| !s.is_empty());
+    let parent_thread_id = row_str(row, "parent_thread_id").filter(|s| !s.is_empty());
+    let environment_id = row_str(row, "environment_id").filter(|s| !s.is_empty());
+    let secrets = parse_secrets_json(row_str(row, "secrets_json"));
+    let allow_mac = row_bool(row, "allow_mac").unwrap_or(true);
+    let gpu_attached = row_bool(row, "gpu_attached").unwrap_or(false);
+    let desired_state = row_str(row, "desired_state").unwrap_or_else(|| "stopped".to_owned());
+    let actual_state = row_str(row, "actual_state").unwrap_or_else(|| "stopped".to_owned());
+    let generation = row_u64(row, "generation").unwrap_or(1);
+    let created_at_ms = row_i64(row, "created_at_ms")
+        .or_else(|| row_i64(row, "created_at"))
+        .unwrap_or_else(now_ms);
+    let updated_at_ms = row_i64(row, "updated_at_ms")
+        .or_else(|| row_i64(row, "updated_at"))
+        .unwrap_or(created_at_ms);
+
+    Ok(SandboxRecord {
+        thread_id,
+        sandbox_name,
+        store_id,
+        core_port,
+        core_url,
+        core_token,
+        session_id,
+        parent_thread_id,
+        environment_id,
+        secrets,
+        allow_mac,
+        gpu_attached,
+        desired_state,
+        actual_state,
+        generation,
+        created_at_ms,
+        updated_at_ms,
+    })
+}
+
+fn row_to_loop(row: &HashMap<String, Value>) -> Result<LoopRecord, StoreError> {
+    let id = row_str(row, "loop_id")
+        .or_else(|| row_str(row, "id"))
+        .ok_or_else(|| StoreError::Decode("automation_loop row missing loop_id".to_owned()))?;
+    let project_id = row_str(row, "project_id").unwrap_or_else(|| "personal".to_owned());
+    let name = row_str(row, "name").unwrap_or_else(|| id.clone());
+    let schedule_json = row_str(row, "schedule_json").unwrap_or_else(|| "{}".to_owned());
+    let payload_json = row_str(row, "payload_json").unwrap_or_else(|| "{}".to_owned());
+    let schedule = serde_json::from_str::<Value>(&schedule_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let payload = serde_json::from_str::<Value>(&payload_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let interval_secs = row_u64(row, "interval_secs");
+    let paused = row_bool(row, "paused").unwrap_or(false);
+    let created_at_ms = row_i64(row, "created_at_ms")
+        .or_else(|| row_i64(row, "created_at"))
+        .unwrap_or_else(now_ms);
+    let updated_at_ms = row_i64(row, "updated_at_ms")
+        .or_else(|| row_i64(row, "updated_at"))
+        .unwrap_or(created_at_ms);
+    let last_run_at_ms = row_i64(row, "last_run_at_ms").or_else(|| row_i64(row, "last_run_at"));
+
+    Ok(LoopRecord {
+        id,
+        project_id,
+        name,
+        schedule,
+        payload,
+        interval_secs,
+        paused,
+        created_at_ms,
+        updated_at_ms,
+        last_run_at_ms,
+    })
+}
+
+fn row_to_chunk(row: &HashMap<String, Value>) -> Result<HistoryChunk, StoreError> {
+    let chunk_key = row_str(row, "chunk_key")
+        .ok_or_else(|| StoreError::Decode("history_chunk row missing chunk_key".to_owned()))?;
+    let store_id = row_str(row, "store_id")
+        .ok_or_else(|| StoreError::Decode("history_chunk row missing store_id".to_owned()))?;
+    let session_id = row_str(row, "session_id")
+        .ok_or_else(|| StoreError::Decode("history_chunk row missing session_id".to_owned()))?;
+    let first_seq = row_u64(row, "first_seq").unwrap_or(0);
+    let last_seq = row_u64(row, "last_seq").unwrap_or(first_seq);
+    let bytes_val = row
+        .get("gzip_bytes")
+        .ok_or_else(|| StoreError::Decode("history_chunk row missing gzip_bytes".to_owned()))?;
+    let gzip_bytes = parse_sats_bytes(bytes_val)?;
+    Ok(HistoryChunk {
+        chunk_key,
+        store_id,
+        session_id,
+        first_seq,
+        last_seq,
+        gzip_bytes,
+    })
+}
+
+fn row_to_outbox(row: &HashMap<String, Value>) -> Result<LoopOutboxItem, StoreError> {
+    let id = row_u64(row, "id")
+        .ok_or_else(|| StoreError::Decode("loop_run_outbox row missing id".to_owned()))?;
+    let loop_id = row_str(row, "loop_id")
+        .ok_or_else(|| StoreError::Decode("loop_run_outbox row missing loop_id".to_owned()))?;
+    let payload_json = row_str(row, "payload_json").unwrap_or_else(|| "{}".to_owned());
+    let status = row_str(row, "status").unwrap_or_else(|| "pending".to_owned());
+    let result_json = row_str(row, "result_json");
+    Ok(LoopOutboxItem {
+        id,
+        loop_id,
+        payload_json,
+        status,
+        result_json,
+    })
+}
+
+/// Production `StateStore` backed by SpacetimeDB HTTP SQL + Reducer endpoints.
+#[derive(Clone)]
+pub struct SpacetimeStore {
+    client: reqwest::Client,
+    base_url: String,
+    db: String,
+    token: Option<String>,
+}
+
+impl SpacetimeStore {
+    pub fn new(
+        base_url: impl Into<String>,
+        db: impl Into<String>,
+        token: Option<String>,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            client,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            db: db.into(),
+            token: token.filter(|t| !t.trim().is_empty()),
+        }
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.token {
+            Some(token) => req.bearer_auth(token),
+            None => req,
+        }
+    }
+
+    pub async fn sql(&self, query: &str) -> Result<Vec<HashMap<String, Value>>, StoreError> {
+        let url = format!("{}/v1/database/{}/sql", self.base_url, self.db);
+        let resp = self
+            .apply_auth(self.client.post(url))
+            .header(reqwest::header::CONTENT_TYPE, "text/plain")
+            .body(query.to_owned())
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(StoreError::Remote {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        let value: Value = serde_json::from_str(&text)?;
+        parse_sql_rows(&value)
+    }
+
+    pub async fn call_reducer(&self, name: &str, args: Value) -> Result<String, StoreError> {
+        let url = format!("{}/v1/database/{}/call/{name}", self.base_url, self.db);
+        let resp = self
+            .apply_auth(self.client.post(url))
+            .json(&args)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            if text.contains("chunk_exists") {
+                return Err(StoreError::ChunkExists(text));
+            }
+            return Err(StoreError::Remote {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(text)
+    }
+}
+
+impl StateStore for SpacetimeStore {
+    fn get_config(&self, key: &str) -> BoxFuture<'_, Result<Option<String>, StoreError>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            let query = format!(
+                "SELECT value_json FROM config_entry WHERE key = {}",
+                sql_quote(&key)
+            );
+            let rows = self.sql(&query).await?;
+            Ok(rows.first().and_then(|r| row_str(r, "value_json")))
+        })
+    }
+
+    fn set_config(&self, key: &str, value_json: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let key = key.to_owned();
+        let value_json = value_json.to_owned();
+        Box::pin(async move {
+            self.call_reducer("set_config", json!([key, value_json]))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn list_env_secrets(&self) -> BoxFuture<'_, Result<BTreeMap<String, String>, StoreError>> {
+        Box::pin(async move {
+            let rows = self.sql("SELECT key, value FROM env_secret").await?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                if let (Some(k), Some(v)) = (row_str(&row, "key"), row_str(&row, "value")) {
+                    out.insert(k, v);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn set_env_secret(&self, key: &str, value: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let key = key.to_owned();
+        let value = value.to_owned();
+        Box::pin(async move {
+            self.call_reducer("set_env_secret", json!([key, value]))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn delete_env_secret(&self, key: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            self.call_reducer("delete_env_secret", json!([key])).await?;
+            Ok(())
+        })
+    }
+
+    fn list_logins(&self) -> BoxFuture<'_, Result<BTreeMap<String, Value>, StoreError>> {
+        Box::pin(async move {
+            let rows = self.sql("SELECT name, payload_json FROM login_entry").await?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                if let (Some(name), Some(raw)) =
+                    (row_str(&row, "name"), row_str(&row, "payload_json"))
+                {
+                    let val = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
+                    out.insert(name, val);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn set_login(&self, name: &str, payload_json: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let name = name.to_owned();
+        let payload_json = payload_json.to_owned();
+        Box::pin(async move {
+            self.call_reducer("set_login", json!([name, payload_json]))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn delete_login(&self, name: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            self.call_reducer("delete_login", json!([name])).await?;
+            Ok(())
+        })
+    }
+
+    fn list_sandboxes(&self) -> BoxFuture<'_, Result<Vec<SandboxRecord>, StoreError>> {
+        Box::pin(async move {
+            let rows = self.sql("SELECT * FROM sandbox").await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.push(row_to_sandbox(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn get_sandbox(
+        &self,
+        thread_id: &str,
+    ) -> BoxFuture<'_, Result<Option<SandboxRecord>, StoreError>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            let query = format!(
+                "SELECT * FROM sandbox WHERE thread_id = {}",
+                sql_quote(&thread_id)
+            );
+            let rows = self.sql(&query).await?;
+            rows.first().map(row_to_sandbox).transpose()
+        })
+    }
+
+    fn get_sandbox_by_store(
+        &self,
+        store_id: &str,
+    ) -> BoxFuture<'_, Result<Option<SandboxRecord>, StoreError>> {
+        let store_id = store_id.to_owned();
+        Box::pin(async move {
+            let query = format!(
+                "SELECT * FROM sandbox WHERE store_id = {}",
+                sql_quote(&store_id)
+            );
+            let rows = self.sql(&query).await?;
+            rows.first().map(row_to_sandbox).transpose()
+        })
+    }
+
+    fn list_children(
+        &self,
+        parent_thread_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<SandboxRecord>, StoreError>> {
+        let parent_thread_id = parent_thread_id.to_owned();
+        Box::pin(async move {
+            let rows = self.sql("SELECT * FROM sandbox").await?;
+            let mut out = Vec::new();
+            for row in &rows {
+                let rec = row_to_sandbox(row)?;
+                if rec.parent_thread_id.as_deref() == Some(parent_thread_id.as_str()) {
+                    out.push(rec);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn upsert_sandbox(
+        &self,
+        record: SandboxRecord,
+    ) -> BoxFuture<'_, Result<SandboxRecord, StoreError>> {
+        Box::pin(async move {
+            let secrets_json = record
+                .secrets
+                .as_ref()
+                .map(|s| serde_json::to_string(s))
+                .transpose()?;
+            let args = json!([
+                record.thread_id,
+                record.sandbox_name,
+                record.store_id,
+                record.core_port,
+                record.core_url,
+                record.core_token,
+                sats_opt(record.session_id.clone()),
+                sats_opt(record.parent_thread_id.clone()),
+                sats_opt(record.environment_id.clone()),
+                sats_opt(secrets_json),
+                record.allow_mac,
+                record.gpu_attached,
+                record.desired_state,
+                record.actual_state,
+                record.generation,
+            ]);
+            self.call_reducer("upsert_sandbox", args).await?;
+            Ok(record)
+        })
+    }
+
+    fn update_sandbox_state(
+        &self,
+        thread_id: &str,
+        desired_state: &str,
+        actual_state: &str,
+        session_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let thread_id = thread_id.to_owned();
+        let desired_state = desired_state.to_owned();
+        let actual_state = actual_state.to_owned();
+        let session_id = session_id.map(ToOwned::to_owned);
+        Box::pin(async move {
+            let args = json!([thread_id, desired_state, actual_state, sats_opt(session_id)]);
+            self.call_reducer("update_sandbox_state", args).await?;
+            Ok(())
+        })
+    }
+
+    fn delete_sandbox(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            let existed = self.get_sandbox(&thread_id).await?.is_some();
+            if existed {
+                self.call_reducer("delete_sandbox", json!([thread_id]))
+                    .await?;
+            }
+            Ok(existed)
+        })
+    }
+
+    fn put_history_chunk(
+        &self,
+        chunk: HistoryChunk,
+        _if_none_match_star: bool,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            let args = json!([
+                chunk.chunk_key,
+                chunk.store_id,
+                chunk.session_id,
+                chunk.first_seq,
+                chunk.last_seq,
+                chunk.gzip_bytes,
+            ]);
+            self.call_reducer("put_history_chunk", args).await?;
+            Ok(())
+        })
+    }
+
+    fn list_history_chunks(
+        &self,
+        store_id: &str,
+        session_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<HistoryChunk>, StoreError>> {
+        let store_id = store_id.to_owned();
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            let query = format!(
+                "SELECT * FROM history_chunk WHERE store_id = {} AND session_id = {}",
+                sql_quote(&store_id),
+                sql_quote(&session_id)
+            );
+            let rows = self.sql(&query).await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.push(row_to_chunk(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn enqueue_relay(
+        &self,
+        from_thread_id: &str,
+        to_thread_id: &str,
+        request_id: &str,
+        action: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<Option<u64>, StoreError>> {
+        let from_thread_id = from_thread_id.to_owned();
+        let to_thread_id = to_thread_id.to_owned();
+        let request_id = request_id.to_owned();
+        let action = action.to_owned();
+        let payload_json = payload_json.to_owned();
+        Box::pin(async move {
+            self.call_reducer(
+                "enqueue_relay",
+                json!([from_thread_id, to_thread_id, request_id, action, payload_json]),
+            )
+            .await?;
+            let query = format!(
+                "SELECT id FROM relay_message WHERE request_id = {}",
+                sql_quote(&request_id)
+            );
+            let rows = self.sql(&query).await?;
+            Ok(rows.iter().filter_map(|r| row_u64(r, "id")).max())
+        })
+    }
+
+    fn ack_relay(
+        &self,
+        id: u64,
+        status: &str,
+        error: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let status = status.to_owned();
+        let error = error.map(ToOwned::to_owned);
+        Box::pin(async move {
+            self.call_reducer("ack_relay", json!([id, status, sats_opt(error)]))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn list_loops(&self) -> BoxFuture<'_, Result<Vec<LoopRecord>, StoreError>> {
+        Box::pin(async move {
+            let rows = self.sql("SELECT * FROM automation_loop").await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.push(row_to_loop(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn get_loop(&self, loop_id: &str) -> BoxFuture<'_, Result<Option<LoopRecord>, StoreError>> {
+        let loop_id = loop_id.to_owned();
+        Box::pin(async move {
+            let query = format!(
+                "SELECT * FROM automation_loop WHERE loop_id = {}",
+                sql_quote(&loop_id)
+            );
+            let rows = self.sql(&query).await?;
+            rows.first().map(row_to_loop).transpose()
+        })
+    }
+
+    fn upsert_loop(&self, record: LoopRecord) -> BoxFuture<'_, Result<LoopRecord, StoreError>> {
+        Box::pin(async move {
+            let schedule_json = serde_json::to_string(&record.schedule)?;
+            let payload_json = serde_json::to_string(&record.payload)?;
+            let args = json!([
+                record.id,
+                record.project_id,
+                record.name,
+                schedule_json,
+                payload_json,
+                sats_opt(record.interval_secs),
+                record.paused,
+            ]);
+            self.call_reducer("upsert_loop", args).await?;
+            Ok(record)
+        })
+    }
+
+    fn delete_loop(&self, loop_id: &str) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let loop_id = loop_id.to_owned();
+        Box::pin(async move {
+            let existed = self.get_loop(&loop_id).await?.is_some();
+            if existed {
+                self.call_reducer("delete_loop", json!([loop_id])).await?;
+            }
+            Ok(existed)
+        })
+    }
+
+    fn list_pending_loop_runs(&self) -> BoxFuture<'_, Result<Vec<LoopOutboxItem>, StoreError>> {
+        Box::pin(async move {
+            let rows = self
+                .sql("SELECT * FROM loop_run_outbox WHERE status = 'pending'")
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                out.push(row_to_outbox(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn ack_loop_run(
+        &self,
+        id: u64,
+        status: &str,
+        result_json: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let status = status.to_owned();
+        let result_json = result_json.map(ToOwned::to_owned);
+        Box::pin(async move {
+            self.call_reducer("ack_loop_run", json!([id, status, sats_opt(result_json)]))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn append_diagnostic(
+        &self,
+        store_id: &str,
+        kind: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let store_id = store_id.to_owned();
+        let kind = kind.to_owned();
+        let payload_json = payload_json.to_owned();
+        Box::pin(async move {
+            self.call_reducer("append_diagnostic", json!([store_id, kind, payload_json]))
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+#[derive(Default)]
+struct MemoryData {
+    config: BTreeMap<String, String>,
+    env_secrets: BTreeMap<String, String>,
+    logins: BTreeMap<String, Value>,
+    sandboxes: BTreeMap<String, SandboxRecord>,
+    chunks: BTreeMap<String, HistoryChunk>,
+    relays: Vec<RelayMessageRecord>,
+    next_relay_id: u64,
+    loops: BTreeMap<String, LoopRecord>,
+    outbox: Vec<LoopOutboxItem>,
+    next_outbox_id: u64,
+    diagnostics: Vec<(String, String, String)>,
+}
+
+/// In-memory `StateStore` for standalone unit and router tests.
+#[derive(Clone, Default)]
+pub struct MemoryStore {
+    inner: Arc<RwLock<MemoryData>>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_outbox(&self, loop_id: impl Into<String>, payload_json: impl Into<String>) -> u64 {
+        let mut data = self.inner.write().unwrap();
+        data.next_outbox_id += 1;
+        let id = data.next_outbox_id;
+        data.outbox.push(LoopOutboxItem {
+            id,
+            loop_id: loop_id.into(),
+            payload_json: payload_json.into(),
+            status: "pending".to_owned(),
+            result_json: None,
+        });
+        id
+    }
+
+    pub fn outbox_items(&self) -> Vec<LoopOutboxItem> {
+        self.inner.read().unwrap().outbox.clone()
+    }
+
+    pub fn relay_messages(&self) -> Vec<RelayMessageRecord> {
+        self.inner.read().unwrap().relays.clone()
+    }
+
+    pub fn diagnostics(&self) -> Vec<(String, String, String)> {
+        self.inner.read().unwrap().diagnostics.clone()
+    }
+}
+
+impl StateStore for MemoryStore {
+    fn get_config(&self, key: &str) -> BoxFuture<'_, Result<Option<String>, StoreError>> {
+        let val = self.inner.read().unwrap().config.get(key).cloned();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn set_config(&self, key: &str, value_json: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.inner
+            .write()
+            .unwrap()
+            .config
+            .insert(key.to_owned(), value_json.to_owned());
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn list_env_secrets(&self) -> BoxFuture<'_, Result<BTreeMap<String, String>, StoreError>> {
+        let val = self.inner.read().unwrap().env_secrets.clone();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn set_env_secret(&self, key: &str, value: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.inner
+            .write()
+            .unwrap()
+            .env_secrets
+            .insert(key.to_owned(), value.to_owned());
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn delete_env_secret(&self, key: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.inner.write().unwrap().env_secrets.remove(key);
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn list_logins(&self) -> BoxFuture<'_, Result<BTreeMap<String, Value>, StoreError>> {
+        let val = self.inner.read().unwrap().logins.clone();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn set_login(&self, name: &str, payload_json: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        let val = serde_json::from_str(payload_json)
+            .unwrap_or_else(|_| Value::String(payload_json.to_owned()));
+        self.inner
+            .write()
+            .unwrap()
+            .logins
+            .insert(name.to_owned(), val);
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn delete_login(&self, name: &str) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.inner.write().unwrap().logins.remove(name);
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn list_sandboxes(&self) -> BoxFuture<'_, Result<Vec<SandboxRecord>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .sandboxes
+            .values()
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn get_sandbox(
+        &self,
+        thread_id: &str,
+    ) -> BoxFuture<'_, Result<Option<SandboxRecord>, StoreError>> {
+        let val = self.inner.read().unwrap().sandboxes.get(thread_id).cloned();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn get_sandbox_by_store(
+        &self,
+        store_id: &str,
+    ) -> BoxFuture<'_, Result<Option<SandboxRecord>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .sandboxes
+            .values()
+            .find(|s| s.store_id == store_id)
+            .cloned();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn list_children(
+        &self,
+        parent_thread_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<SandboxRecord>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .sandboxes
+            .values()
+            .filter(|s| s.parent_thread_id.as_deref() == Some(parent_thread_id))
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn upsert_sandbox(
+        &self,
+        record: SandboxRecord,
+    ) -> BoxFuture<'_, Result<SandboxRecord, StoreError>> {
+        self.inner
+            .write()
+            .unwrap()
+            .sandboxes
+            .insert(record.thread_id.clone(), record.clone());
+        Box::pin(async move { Ok(record) })
+    }
+
+    fn update_sandbox_state(
+        &self,
+        thread_id: &str,
+        desired_state: &str,
+        actual_state: &str,
+        session_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        if let Some(rec) = self.inner.write().unwrap().sandboxes.get_mut(thread_id) {
+            rec.desired_state = desired_state.to_owned();
+            rec.actual_state = actual_state.to_owned();
+            if let Some(s) = session_id {
+                rec.session_id = Some(s.to_owned());
+            }
+            rec.updated_at_ms = now_ms();
+        }
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn delete_sandbox(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let existed = self
+            .inner
+            .write()
+            .unwrap()
+            .sandboxes
+            .remove(thread_id)
+            .is_some();
+        Box::pin(async move { Ok(existed) })
+    }
+
+    fn put_history_chunk(
+        &self,
+        chunk: HistoryChunk,
+        if_none_match_star: bool,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let mut data = self.inner.write().unwrap();
+        if if_none_match_star && data.chunks.contains_key(&chunk.chunk_key) {
+            let key = chunk.chunk_key;
+            return Box::pin(async move { Err(StoreError::ChunkExists(key)) });
+        }
+        data.chunks.insert(chunk.chunk_key.clone(), chunk);
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn list_history_chunks(
+        &self,
+        store_id: &str,
+        session_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<HistoryChunk>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .chunks
+            .values()
+            .filter(|c| c.store_id == store_id && c.session_id == session_id)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn enqueue_relay(
+        &self,
+        from_thread_id: &str,
+        to_thread_id: &str,
+        request_id: &str,
+        action: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<Option<u64>, StoreError>> {
+        let mut data = self.inner.write().unwrap();
+        data.next_relay_id += 1;
+        let id = data.next_relay_id;
+        data.relays.push(RelayMessageRecord {
+            id,
+            from_thread_id: from_thread_id.to_owned(),
+            to_thread_id: to_thread_id.to_owned(),
+            request_id: request_id.to_owned(),
+            action: action.to_owned(),
+            payload_json: payload_json.to_owned(),
+            status: "pending".to_owned(),
+            error: None,
+        });
+        Box::pin(async move { Ok(Some(id)) })
+    }
+
+    fn ack_relay(
+        &self,
+        id: u64,
+        status: &str,
+        error: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let mut data = self.inner.write().unwrap();
+        if let Some(item) = data.relays.iter_mut().find(|r| r.id == id) {
+            item.status = status.to_owned();
+            item.error = error.map(ToOwned::to_owned);
+        }
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn list_loops(&self) -> BoxFuture<'_, Result<Vec<LoopRecord>, StoreError>> {
+        let val = self.inner.read().unwrap().loops.values().cloned().collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn get_loop(&self, loop_id: &str) -> BoxFuture<'_, Result<Option<LoopRecord>, StoreError>> {
+        let val = self.inner.read().unwrap().loops.get(loop_id).cloned();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn upsert_loop(&self, record: LoopRecord) -> BoxFuture<'_, Result<LoopRecord, StoreError>> {
+        self.inner
+            .write()
+            .unwrap()
+            .loops
+            .insert(record.id.clone(), record.clone());
+        Box::pin(async move { Ok(record) })
+    }
+
+    fn delete_loop(&self, loop_id: &str) -> BoxFuture<'_, Result<bool, StoreError>> {
+        let existed = self.inner.write().unwrap().loops.remove(loop_id).is_some();
+        Box::pin(async move { Ok(existed) })
+    }
+
+    fn list_pending_loop_runs(&self) -> BoxFuture<'_, Result<Vec<LoopOutboxItem>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .outbox
+            .iter()
+            .filter(|i| i.status == "pending")
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn ack_loop_run(
+        &self,
+        id: u64,
+        status: &str,
+        result_json: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let mut data = self.inner.write().unwrap();
+        if let Some(item) = data.outbox.iter_mut().find(|i| i.id == id) {
+            item.status = status.to_owned();
+            item.result_json = result_json.map(ToOwned::to_owned);
+        }
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn append_diagnostic(
+        &self,
+        store_id: &str,
+        kind: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        self.inner.write().unwrap().diagnostics.push((
+            store_id.to_owned(),
+            kind.to_owned(),
+            payload_json.to_owned(),
+        ));
+        Box::pin(async move { Ok(()) })
+    }
+}
