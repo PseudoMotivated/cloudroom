@@ -119,7 +119,12 @@ export class CloudDelivery {
     this.timer.unref();
     const epoch = this.rt.epoch;
     void this.rt.dropRetiredVm().then(async (saved) => {
-      if (!saved?.token || this.rt.stopped || epoch !== this.rt.epoch) return;
+      if (this.rt.stopped || epoch !== this.rt.epoch) return;
+      if (!saved?.token && !saved?.sandboxToken && process.env.CLOUDROOM_SELFHOST_BOOTSTRAP === "1") {
+        await this.auth.bootstrapSelfHost();
+        return;
+      }
+      if (!saved?.token) return;
       const capabilities = capabilitiesSchema.parse(await (await this.rt.client()).capabilities());
       if (this.rt.stopped || epoch !== this.rt.epoch) return;
       this.rt.lastCapabilities = capabilities;

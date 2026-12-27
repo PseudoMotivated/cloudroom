@@ -11,6 +11,7 @@ import { authRequiredMessages, CloudroomClient, CloudroomConnectionError, Cloudr
 import { stopPreviews } from "./previews.js";
 import {
   accountSchema,
+  configuredWebsite,
   connectionSchema,
   devProdSyncBlocked,
   HOSTED_WEBSITE,
@@ -43,6 +44,12 @@ export interface AuthHooks {
   retryStart: (threadId: string) => Promise<void>;
 }
 
+const selfHostHandoffSchema = z.object({
+  account: accountSchema,
+  connection: connectionSchema.omit({ projectId: true }).strict().optional(),
+  sandboxes: z.object({ token: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional(),
+}).strict().refine((handoff) => handoff.connection || handoff.sandboxes, "A VM connection or cloud sandboxes are required.");
+
 /**
  * Isolated account & agent-login module (Claude, Codex, Cursor, Pi, login sync).
  * Follows cloudroom-setup rules: keep login paths strictly stable and isolated.
@@ -51,6 +58,7 @@ export class CloudAccountAuth {
   private claudeConnected: boolean | null = null;
   private readonly resumingStarts = new Set<string>();
   private signInCopyAt = 0;
+  private selfHostBootstrapping: Promise<boolean> | null = null;
   /** The Mac Codex login last resent after a Cloud refusal: each one is tried once, then only a new sign-in helps. */
   private codexTried: string | null = null;
   private healingCodex = 0;
@@ -89,6 +97,56 @@ export class CloudAccountAuth {
     } catch (error) {
       this.rt.host.warn("Pi providers could not be copied to the cloud", error);
     }
+  }
+
+  /** Zero-click self-hosted bootstrap: fetches a handoff from a configured non-hosted
+   *  CLOUDROOM_WEBSITE_URL when CLOUDROOM_SELFHOST_BOOTSTRAP=1 and no connection is saved yet. */
+  bootstrapSelfHost(): Promise<boolean> {
+    if (this.selfHostBootstrapping) return this.selfHostBootstrapping;
+    const run = (async (): Promise<boolean> => {
+      if (process.env.CLOUDROOM_SELFHOST_BOOTSTRAP !== "1") return false;
+      const website = configuredWebsite();
+      if (website === HOSTED_WEBSITE || website === "https://cloudroom.dev") {
+        this.rt.host.warn("CLOUDROOM_SELFHOST_BOOTSTRAP ignored for hosted cloudroom.dev", website);
+        return false;
+      }
+      const existing = await this.rt.savedConnection();
+      if (existing?.token || existing?.sandboxToken) return false;
+      const epoch = this.rt.epoch;
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        "X-Cloudroom-Bootstrap": "1",
+      };
+      const bootstrapToken = process.env.CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN?.trim();
+      if (bootstrapToken) headers.Authorization = `Bearer ${bootstrapToken}`;
+      const response = await fetch(`${website}/api/desktop/handoff`, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`Self-host handoff returned HTTP ${response.status}.`);
+      }
+      const handoff = selfHostHandoffSchema.parse(await response.json());
+      if (this.rt.stopped || this.rt.epoch !== epoch) return false;
+      await this.configure(
+        handoff.connection ?? null,
+        handoff.account,
+        undefined,
+        website,
+        handoff.sandboxes?.token,
+      );
+      return true;
+    })().catch((error: unknown) => {
+      this.rt.host.warn("Self-hosted bootstrap failed", error);
+      return false;
+    }).finally(() => {
+      this.selfHostBootstrapping = null;
+    });
+    this.selfHostBootstrapping = run;
+    return run;
   }
 
   /** Saves a VM connection, the desktop token for cloud sandboxes, or both (docs/scopes/sandboxes.md). */

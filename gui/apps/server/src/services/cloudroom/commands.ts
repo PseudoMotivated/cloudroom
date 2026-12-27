@@ -218,6 +218,7 @@ class CloudroomService {
   devProdSyncBlocked() { return this.auth.devProdSyncBlocked(); }
   syncSkillNow(name: string) { return this.auth.syncSkillNow(name); }
   configure(raw: unknown, account?: CloudroomAccount, signal?: AbortSignal, websiteUrl?: string, sandboxToken?: string) { return this.auth.configure(raw, account, signal, websiteUrl, sandboxToken); }
+  bootstrapSelfHost() { return this.auth.bootstrapSelfHost(); }
   disconnect(refused?: string) { return this.auth.disconnect(refused); }
   copyLoginsNow() { return this.auth.copyLoginsNow(); }
   resetSignInCopy() { this.auth.resetSignInCopy(); }
