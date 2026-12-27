@@ -406,10 +406,32 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 "/home/cloudroom-agent/.codex/auth.json",
                 val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
             ),
-            "claude" => (
-                "/home/cloudroom-agent/.claude/.credentials.json",
-                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
-            ),
+            "claude" => {
+                if let Some(obj) = val.as_object() {
+                    if let Some(tok) = obj.get("token").and_then(Value::as_str) {
+                        let plan = obj.get("plan").and_then(Value::as_str).unwrap_or("");
+                        (
+                            "/var/lib/cloudroom/history/claude-oauth-token",
+                            Some(format!("{tok}\n{plan}\n")),
+                        )
+                    } else if let Some(key) = obj.get("apiKey").and_then(Value::as_str) {
+                        (
+                            "/var/lib/cloudroom/history/claude-api-key",
+                            Some(format!("{key}\n")),
+                        )
+                    } else {
+                        (
+                            "/home/cloudroom-agent/.claude/.credentials.json",
+                            serde_json::to_string(&val).ok(),
+                        )
+                    }
+                } else {
+                    (
+                        "/home/cloudroom-agent/.claude/.credentials.json",
+                        val.as_str().map(ToOwned::to_owned),
+                    )
+                }
+            }
             "opencode" => (
                 "/home/cloudroom-agent/.local/share/opencode/auth.json",
                 val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
@@ -463,7 +485,7 @@ async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
                 vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
-                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi 2>/dev/null || true".to_owned(),
+                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi 2>/dev/null || true; chown cloudroom:cloudroom /var/lib/cloudroom/history/claude-oauth-token /var/lib/cloudroom/history/claude-api-key 2>/dev/null || true".to_owned(),
                 ],
                 ExecOptions::default(),
             )

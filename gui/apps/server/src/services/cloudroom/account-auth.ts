@@ -67,12 +67,22 @@ export class CloudAccountAuth {
   private skillSyncTimer: ReturnType<typeof setTimeout> | null = null;
   /** A Codex sign-in started here on the cloud VM (not a sandbox), so the status that sees it connected resumes. */
   private codexSigningIn = false;
+  /** Remote-safe Codex Device Code sign-in used when running self-hosted headless (no localhost:1455 callback). */
+  private codexDeviceSignIn: {
+    sessionId: string;
+    verificationUri: string;
+    userCode: string;
+    expiresAt: number;
+    startedAt: number;
+    error: string | null;
+  } | null = null;
   private loopLogins: { at: number; counts: Partial<Record<CloudLoginProvider, number>> } | null = null;
 
   constructor(private readonly rt: CloudRuntime, private readonly hooks: AuthHooks) {}
 
   resetOnStop(): void {
     this.claudeConnected = null;
+    this.codexDeviceSignIn = null;
     this.rt.codexAccounts.cancelBrowserSignIn();
     if (this.skillSyncTimer) {
       clearTimeout(this.skillSyncTimer);
@@ -591,6 +601,7 @@ export class CloudAccountAuth {
     if (sandbox) {
       let copied = false;
       if (action === "cancel") {
+        this.codexDeviceSignIn = null;
         this.rt.codexAccounts.cancelBrowserSignIn();
         cancelMacCodexLogin();
       }
@@ -599,11 +610,63 @@ export class CloudAccountAuth {
         // When Cloud has no Codex login yet and this computer already has a live-verified Codex login with
         // login copying enabled, reuse it with zero clicks. Otherwise run website-managed browser PKCE OAuth:
         // no local CLI install, no copy_logins_off dead-end, and central website token renewal (ADR 0195).
+        // On a headless self-hosted server (accessed over Tailscale), localhost:1455 callbacks cannot reach
+        // back from a remote browser, so use Cloudroom's built-in OpenAI Device Code flow instead.
         const canCopyLocal = sandbox.state === "missing"
           && await copyLogins(this.rt.host.deps) === true
           && !await this.rt.codexAccounts.selected();
         if (canCopyLocal && await this.resendMacCodex()) copied = true;
-        else await this.rt.codexAccounts.startBrowserSignIn();
+        else if (process.env.CLOUDROOM_SELFHOST_BOOTSTRAP === "1") {
+          const started = await this.rt.codexAccounts.request({ action: "start" }) as {
+            sessionId: string;
+            verificationUri: string;
+            userCode: string;
+            expiresAt: number;
+          };
+          this.codexDeviceSignIn = {
+            sessionId: started.sessionId,
+            verificationUri: started.verificationUri,
+            userCode: started.userCode,
+            expiresAt: started.expiresAt,
+            startedAt: Date.now(),
+            error: null,
+          };
+        } else await this.rt.codexAccounts.startBrowserSignIn();
+      }
+      if (this.codexDeviceSignIn && !copied) {
+        const device = this.codexDeviceSignIn;
+        if (action !== "login") {
+          const polled = await this.rt.codexAccounts.request({
+            action: "poll",
+            sessionId: device.sessionId,
+          }) as { status: "pending" | "complete" | "error"; message: string | null };
+          if (polled.status === "complete") {
+            this.codexDeviceSignIn = null;
+            this.codexFixed();
+            void this.rt.sandboxes.copyCloudLogins(true).catch(() => {});
+            const localHostId = this.rt.host.config?.dataDir
+              ? readPrimaryHostIdFromDataDir({ dataDir: this.rt.host.config.dataDir })
+              : null;
+            if (localHostId) {
+              this.rt.host.deps.lifecycleDedupers?.providerModelCatalogs.markProviderStale(localHostId, "codex");
+              this.rt.host.deps.hub?.notifyHost(localHostId, ["provider-model-catalog-changed"]);
+            }
+            const status = (await this.sandboxLogin("codex")) ?? sandbox;
+            return { ...status, state: "connected" as const };
+          }
+          if (polled.status === "error") {
+            this.codexDeviceSignIn = null;
+            return { ...sandbox, state: "error" as const, message: polled.message ?? "Codex sign-in failed." };
+          }
+        }
+        return {
+          ...sandbox,
+          state: "waiting" as const,
+          login_id: device.sessionId,
+          verification_url: device.verificationUri,
+          user_code: device.userCode,
+          message: "Enter this code on OpenAI's sign-in page.",
+        };
       }
       const oauth = this.rt.codexAccounts.browserSignIn();
       if (oauth && !copied) {
