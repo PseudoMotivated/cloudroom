@@ -6,7 +6,8 @@ use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use cloudroom_lxc_driver::{CreateSandboxOptions, SandboxState};
+use base64::Engine as _;
+use cloudroom_lxc_driver::{CreateSandboxOptions, ExecOptions, SandboxState};
 use cloudroom_selfhost_protocol::{
     AutoDeletePolicy, DesiredSandboxState, LoopMode, SandboxLifecycle, SandboxPort,
     ThreadAccessLevel,
@@ -55,7 +56,6 @@ const SAAS_STUB_PATHS: &[&str] = &[
     "plugins",
     "projects",
     "project-shares",
-    "codex-accounts",
     "connectors",
     "decide",
     "director",
@@ -292,7 +292,7 @@ fn build_view(thread: &str, view: SandboxViewState<'_>) -> Value {
     obj.insert("state".to_owned(), json!(state_str));
     obj.insert("generation".to_owned(), json!(generation));
     obj.insert("issue".to_owned(), Value::Null);
-    obj.insert("vps".to_owned(), json!(true));
+    obj.insert("vps".to_owned(), json!(false));
     if let Some(r) = awake_record {
         obj.insert("origin".to_owned(), json!(r.core_url));
         obj.insert("coreUrl".to_owned(), json!(r.core_url));
@@ -374,7 +374,97 @@ async fn build_core_env(
     );
     env.insert("CLOUDROOM_TOKEN".to_owned(), core_token.to_owned());
     env.insert("CLOUDROOM_LOCAL_HISTORY".to_owned(), "1".to_owned());
+    env.entry("CLOUDROOM_CODEX_BINARY".to_owned())
+        .or_insert_with(|| "/usr/local/bin/codex".to_owned());
+    env.entry("CLOUDROOM_CODEX_HOME".to_owned())
+        .or_insert_with(|| "/home/cloudroom-agent/.codex".to_owned());
+    env.entry("CLOUDROOM_CODEX_MODEL".to_owned())
+        .or_insert_with(|| "gpt-5.4".to_owned());
+    env.entry("CLOUDROOM_PI_BINARY".to_owned())
+        .or_insert_with(|| "/usr/local/bin/pi".to_owned());
+    env.entry("CLOUDROOM_PI_HOME".to_owned())
+        .or_insert_with(|| "/home/cloudroom-agent/.pi/agent".to_owned());
+    env.entry("CLOUDROOM_PI_MODEL".to_owned())
+        .or_insert_with(|| "claude-sonnet-4-6".to_owned());
+    env.entry("CLOUDROOM_PI_PROVIDER".to_owned())
+        .or_insert_with(|| "anthropic".to_owned());
     Ok(env)
+}
+
+async fn inject_saved_logins(state: &AppState, sandbox_name: &str) {
+    let Ok(logins) = state.store.list_logins().await else {
+        return;
+    };
+    let mut pushed_any = false;
+    for (name, val) in logins {
+        let (path, content): (&str, Option<String>) = match name.as_str() {
+            "codex" => (
+                "/home/cloudroom-agent/.codex/auth.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "claude" => (
+                "/home/cloudroom-agent/.claude/.credentials.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "opencode" => (
+                "/home/cloudroom-agent/.local/share/opencode/auth.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "pi" => (
+                "/home/cloudroom-agent/.pi/agent/auth.json",
+                val.as_str().map(ToOwned::to_owned).or_else(|| serde_json::to_string(&val).ok()),
+            ),
+            "antigravity" => {
+                if let Some(obj) = val.as_object() {
+                    if let Some(api_key) = obj.get("apiKey").and_then(Value::as_str) {
+                        (
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/cloudroom-api-key",
+                            Some(api_key.to_owned()),
+                        )
+                    } else if let Some(oauth) = obj.get("oauth") {
+                        (
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token",
+                            serde_json::to_string(oauth).ok(),
+                        )
+                    } else {
+                        (
+                            "/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token",
+                            serde_json::to_string(&val).ok(),
+                        )
+                    }
+                } else {
+                    (
+                        "/home/cloudroom-agent/.gemini/antigravity-cli/antigravity-oauth-token",
+                        val.as_str().map(ToOwned::to_owned),
+                    )
+                }
+            }
+            _ => continue,
+        };
+        if let Some(text) = content.filter(|s| !s.is_empty())
+            && state
+                .driver
+                .push_file(sandbox_name, path, text.into_bytes(), Some("0600"), None, None)
+                .await
+                .is_ok()
+        {
+            pushed_any = true;
+        }
+    }
+    if pushed_any {
+        let _ = state
+            .driver
+            .exec(
+                sandbox_name,
+                vec![
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    "chown -R cloudroom-agent:cloudroom-agent /home/cloudroom-agent/.codex /home/cloudroom-agent/.claude /home/cloudroom-agent/.gemini /home/cloudroom-agent/.local/share/opencode /home/cloudroom-agent/.pi 2>/dev/null || true".to_owned(),
+                ],
+                ExecOptions::default(),
+            )
+            .await;
+    }
 }
 
 async fn wake_lock_for(state: &AppState, thread: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -512,6 +602,7 @@ async fn ensure_sandbox_awake(
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        inject_saved_logins(state, &created_name).await;
 
         let now = now_ms();
         let initial_session = non_empty_str(body.get("session"))
@@ -916,7 +1007,7 @@ async fn handle_sandboxes(
     }
 }
 
-async fn handle_vps(state: &AppState, body: &Map<String, Value>) -> Result<Value, String> {
+async fn handle_vps(_state: &AppState, body: &Map<String, Value>) -> Result<Value, String> {
     let action = body
         .get("action")
         .and_then(Value::as_str)
@@ -926,76 +1017,308 @@ async fn handle_vps(state: &AppState, body: &Map<String, Value>) -> Result<Value
         return Ok(json!({ "code": "SELFHOST", "expiresAt": null }));
     }
 
-    let backend_name = format!("selfhost-{}", state.driver.backend().as_str());
-    if action == "disconnect" {
-        return Ok(json!({
-            "connected": true,
-            "name": backend_name,
-            "useForCloud": true,
-            "fallback": false,
-            "busy": null,
-            "state": "online",
-            "critical": null,
-            "health": null
-        }));
+    // Report VPS as disconnected so the UI treats this self-hosted LXD backend as native "Cloud"
+    // rather than labeling threads as "VPS".
+    Ok(json!({
+        "connected": false,
+        "name": null,
+        "useForCloud": false,
+        "fallback": false,
+        "busy": null,
+        "state": "disconnected",
+        "critical": null,
+        "health": null
+    }))
+}
+
+fn decode_jwt_claims(jwt: &str) -> Option<Value> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn handle_codex_accounts(
+    store: &dyn StateStore,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("list");
+    let settings = get_settings(store).await.map_err(|e| e.to_string())?;
+    let stored = settings
+        .get("codexAccounts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut selected: Option<String> = stored
+        .get("selected")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mut accounts: Vec<Value> = stored
+        .get("accounts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut mutated = false;
+    match action {
+        "list" => {}
+        "add" => {
+            let Some(tokens) = body.get("tokens").and_then(Value::as_object) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing tokens." })));
+            };
+            let Some(access_token) = non_empty_str(tokens.get("access_token")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing access_token." })));
+            };
+            let refresh_token = non_empty_str(tokens.get("refresh_token")).unwrap_or_default();
+            let id_token = non_empty_str(tokens.get("id_token")).unwrap_or_default();
+            let claims = decode_jwt_claims(&id_token).or_else(|| decode_jwt_claims(&access_token));
+            let email = claims
+                .as_ref()
+                .and_then(|c| c.get("email"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let auth_claim = claims
+                .as_ref()
+                .and_then(|c| c.get("https://api.openai.com/auth"));
+            let plan = auth_claim
+                .and_then(|a| a.get("chatgpt_plan_type"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let account_id = auth_claim
+                .and_then(|a| a.get("chatgpt_account_id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let expires_at = claims
+                .as_ref()
+                .and_then(|c| c.get("exp"))
+                .and_then(Value::as_i64)
+                .map(|s| s * 1000);
+            let id = format!("cdx_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let name = non_empty_str(body.get("name")).or_else(|| email.clone());
+
+            accounts.push(json!({
+                "id": id,
+                "name": name,
+                "email": email,
+                "plan": plan,
+                "accountId": account_id,
+                "error": Value::Null,
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "idToken": id_token,
+                "expiresAt": expires_at,
+            }));
+            if body.get("use").and_then(Value::as_bool).unwrap_or(false) || selected.is_none() {
+                selected = Some(id);
+            }
+            let auth_json = json!({
+                "tokens": {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "id_token": id_token,
+                    "account_id": account_id,
+                }
+            });
+            let _ = store.set_login("codex", &auth_json.to_string()).await;
+            mutated = true;
+        }
+        "use" => {
+            selected = non_empty_str(body.get("id"));
+            if let Some(sel) = selected.as_deref()
+                && let Some(acct) = accounts.iter().find(|a| a.get("id").and_then(Value::as_str) == Some(sel))
+            {
+                let auth_json = json!({
+                    "tokens": {
+                        "access_token": acct.get("accessToken").and_then(Value::as_str).unwrap_or(""),
+                        "refresh_token": acct.get("refreshToken").and_then(Value::as_str).unwrap_or(""),
+                        "id_token": acct.get("idToken").and_then(Value::as_str).unwrap_or(""),
+                        "account_id": acct.get("accountId").and_then(Value::as_str),
+                    }
+                });
+                let _ = store.set_login("codex", &auth_json.to_string()).await;
+            }
+            mutated = true;
+        }
+        "remove" => {
+            if let Some(id) = non_empty_str(body.get("id")) {
+                accounts.retain(|a| a.get("id").and_then(Value::as_str) != Some(id.as_str()));
+                if selected.as_deref() == Some(id.as_str()) {
+                    selected = accounts
+                        .first()
+                        .and_then(|a| a.get("id"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                }
+                mutated = true;
+            }
+        }
+        "rename" => {
+            if let Some(id) = non_empty_str(body.get("id")) {
+                let next_name = non_empty_str(body.get("name"));
+                for acct in &mut accounts {
+                    if acct.get("id").and_then(Value::as_str) == Some(id.as_str())
+                        && let Some(obj) = acct.as_object_mut()
+                    {
+                        obj.insert("name".to_owned(), json!(next_name));
+                        mutated = true;
+                    }
+                }
+            }
+        }
+        "move" => {
+            if let Some(id) = non_empty_str(body.get("id"))
+                && let Some(idx) = accounts
+                    .iter()
+                    .position(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                let dir = body.get("direction").and_then(Value::as_str).unwrap_or("");
+                if dir == "up" && idx > 0 {
+                    accounts.swap(idx, idx - 1);
+                    mutated = true;
+                } else if dir == "down" && idx + 1 < accounts.len() {
+                    accounts.swap(idx, idx + 1);
+                    mutated = true;
+                }
+            }
+        }
+        _ => {}
     }
 
-    let settings = if action == "settings" {
+    if mutated {
         let mut patch = Map::new();
-        if let Some(v) = body.get("useForCloud").and_then(Value::as_bool) {
-            patch.insert("vpsUseForCloud".to_owned(), json!(v));
-        }
-        if let Some(v) = body.get("fallback").and_then(Value::as_bool) {
-            patch.insert("vpsFallback".to_owned(), json!(v));
-        }
-        patch_settings(state.store.as_ref(), patch)
+        patch.insert(
+            "codexAccounts".to_owned(),
+            json!({ "selected": selected, "accounts": accounts }),
+        );
+        patch_settings(store, patch)
             .await
-            .map_err(|e| e.to_string())?
-    } else {
-        get_settings(state.store.as_ref())
-            .await
-            .map_err(|e| e.to_string())?
-    };
+            .map_err(|e| e.to_string())?;
+    }
 
-    let use_for_cloud = settings
-        .get("vpsUseForCloud")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let fallback = settings
-        .get("vpsFallback")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    match state.driver.health().await {
-        Ok(health) => Ok(json!({
-            "connected": true,
-            "name": format!("selfhost-{}", health.backend.as_str()),
-            "useForCloud": use_for_cloud,
-            "fallback": fallback,
-            "busy": null,
-            "state": "online",
-            "critical": null,
-            "health": {
-                "cpu": health.cpu_load,
-                "memory": { "used": health.memory_used_bytes, "total": health.memory_total_bytes },
-                "disk": {
-                    "used": health.disk_total_bytes.saturating_sub(health.disk_available_bytes),
-                    "total": health.disk_total_bytes
-                },
-                "running": health.running,
-                "os": health.os
+    let public_accounts: Vec<Value> = accounts
+        .iter()
+        .filter_map(|a| {
+            let access_token = a.get("accessToken").and_then(Value::as_str)?;
+            if access_token.is_empty() {
+                return None;
             }
-        })),
-        Err(_) => Ok(json!({
-            "connected": true,
-            "name": backend_name,
-            "useForCloud": use_for_cloud,
-            "fallback": fallback,
-            "busy": null,
-            "state": "unreachable",
-            "critical": null,
-            "health": null
-        })),
+            Some(json!({
+                "id": a.get("id").and_then(Value::as_str).unwrap_or(""),
+                "name": a.get("name").cloned().unwrap_or(Value::Null),
+                "email": a.get("email").cloned().unwrap_or(Value::Null),
+                "plan": a.get("plan").cloned().unwrap_or(Value::Null),
+                "accountId": a.get("accountId").cloned().unwrap_or(Value::Null),
+                "error": a.get("error").cloned().unwrap_or(Value::Null),
+                "accessToken": access_token,
+                "expiresAt": a.get("expiresAt").cloned().unwrap_or(Value::Null),
+            }))
+        })
+        .collect();
+
+    Ok((
+        StatusCode::OK,
+        json!({
+            "selected": selected,
+            "accounts": public_accounts,
+        }),
+    ))
+}
+
+async fn handle_antigravity(
+    store: &dyn StateStore,
+    body: &Map<String, Value>,
+) -> Result<(StatusCode, Value), String> {
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("status");
+    match action {
+        "status" | "refresh" => {
+            let logins = store.list_logins().await.map_err(|e| e.to_string())?;
+            if let Some(saved) = logins.get("antigravity") {
+                let email = saved
+                    .get("email")
+                    .or_else(|| saved.get("oauth").and_then(|o| o.get("email")))
+                    .and_then(Value::as_str);
+                let catalog = saved.get("catalog").and_then(Value::as_str);
+                Ok((
+                    StatusCode::OK,
+                    json!({
+                        "connected": true,
+                        "email": email,
+                        "catalog": catalog,
+                        "refreshDue": false,
+                    }),
+                ))
+            } else {
+                Ok((
+                    StatusCode::OK,
+                    json!({
+                        "connected": false,
+                        "email": Value::Null,
+                        "catalog": Value::Null,
+                        "refreshDue": false,
+                    }),
+                ))
+            }
+        }
+        "sync" => {
+            let Some(oauth) = body.get("oauth") else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing oauth payload." })));
+            };
+            let catalog = body.get("catalog").and_then(Value::as_str);
+            let email = oauth.get("email").and_then(Value::as_str);
+            let payload = json!({ "oauth": oauth, "catalog": catalog, "email": email });
+            store
+                .set_login("antigravity", &payload.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "connected": true,
+                    "email": email,
+                    "catalog": catalog,
+                    "restart": false,
+                }),
+            ))
+        }
+        "key" => {
+            let Some(api_key) = non_empty_str(body.get("apiKey")) else {
+                return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing apiKey." })));
+            };
+            let payload = json!({ "apiKey": api_key });
+            store
+                .set_login("antigravity", &payload.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "connected": true,
+                    "email": Value::Null,
+                    "catalog": Value::Null,
+                }),
+            ))
+        }
+        "cancel" => Ok((StatusCode::OK, json!({ "cancelled": true }))),
+        "disconnect" => {
+            let _ = store.delete_login("antigravity").await;
+            Ok((
+                StatusCode::OK,
+                json!({ "connected": false, "catalog": Value::Null }),
+            ))
+        }
+        _ => Ok((
+            StatusCode::OK,
+            json!({
+                "connected": false,
+                "email": Value::Null,
+                "catalog": Value::Null,
+            }),
+        )),
     }
 }
 
@@ -1787,6 +2110,8 @@ pub async fn handle_desktop_route(
         "vps" => handle_vps(&state, &payload)
             .await
             .map(|v| (StatusCode::OK, v)),
+        "codex-accounts" => handle_codex_accounts(state.store.as_ref(), &payload).await,
+        "antigravity" => handle_antigravity(state.store.as_ref(), &payload).await,
         "logins" => handle_logins(state.store.as_ref(), &payload).await,
         "environment" => handle_environment(state.store.as_ref(), &payload)
             .await
