@@ -44,19 +44,71 @@ export interface ThreadEventInput {
   payloadJson?: string;
 }
 
+export type EnvironmentLifecycleStatus =
+  | "provisioning"
+  | "ready"
+  | "parked"
+  | "tearing_down"
+  | "failed"
+  | "removed";
+
+export interface EnvironmentSummaryInput {
+  id: string;
+  projectId: string;
+  hostId?: string | null;
+  name?: string | null;
+  path?: string | null;
+  branchName?: string | null;
+  isWorktree?: boolean;
+  ownerThreadId?: string | null;
+  status: EnvironmentLifecycleStatus;
+  reason?: string | null;
+}
+
+export interface ConsolidateBatchInput {
+  projects?: ProjectSummaryInput[];
+  environments?: EnvironmentSummaryInput[];
+  threads?: ThreadSummaryInput[];
+  events?: ThreadEventInput[];
+}
+
+export interface ConsolidateBatchResponse {
+  ok: boolean;
+  consolidationPhase: string;
+  synced: {
+    projects: number;
+    environments: number;
+    threads: number;
+    events: number;
+    queuedMessages: number;
+    interactions: number;
+    commands: number;
+  };
+  warnings: string[];
+}
+
 export interface SnapshotResponse {
   ok: boolean;
+  consolidationPhase?: string;
   counts: {
     projects: number;
+    environments?: number;
     threads: number;
     sandboxes: number;
     loops: number;
     pendingLoopRuns: number;
+    queuedMessages?: number;
+    pendingInteractions?: number;
+    cloudCommands?: number;
   };
   projects: unknown[];
+  environments?: unknown[];
   threads: unknown[];
   sandboxes: unknown[];
   loops: unknown[];
+  queuedMessages?: unknown[];
+  pendingInteractions?: unknown[];
+  cloudCommands?: unknown[];
 }
 
 export class StdbBridgeClient {
@@ -155,6 +207,19 @@ export class StdbBridgeClient {
     const body = (await res.json()) as { synced?: number };
     return typeof body.synced === "number" ? body.synced : events.length;
   }
+
+  async consolidateBatch(batch: ConsolidateBatchInput): Promise<ConsolidateBatchResponse> {
+    const res = await fetch(`${this.baseUrl}/api/stdb/consolidate/batch`, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify(batch),
+      signal: AbortSignal.timeout(Math.max(this.timeoutMs, 15_000)),
+    });
+    if (!res.ok) {
+      throw new Error(`consolidateBatch failed with HTTP ${res.status}`);
+    }
+    return (await res.json()) as ConsolidateBatchResponse;
+  }
 }
 
 export function normalizeProject(raw: Record<string, unknown>): ProjectSummaryInput | null {
@@ -221,6 +286,61 @@ export function normalizeThread(raw: Record<string, unknown>): ThreadSummaryInpu
     status,
     parentThreadId,
     sandboxThreadId: null,
+  };
+}
+
+export function normalizeEnvironmentStatus(raw: unknown): EnvironmentLifecycleStatus {
+  if (typeof raw !== "string") return "provisioning";
+  switch (raw.trim().toLowerCase()) {
+    case "ready":
+    case "active":
+      return "ready";
+    case "parked":
+    case "sleeping":
+      return "parked";
+    case "tearing_down":
+    case "teardown":
+    case "removing":
+      return "tearing_down";
+    case "failed":
+    case "error":
+      return "failed";
+    case "removed":
+    case "deleted":
+      return "removed";
+    case "provisioning":
+    case "pending":
+    default:
+      return "provisioning";
+  }
+}
+
+export function normalizeEnvironment(raw: Record<string, unknown>): EnvironmentSummaryInput | null {
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  const projectId =
+    typeof raw.projectId === "string" && raw.projectId.trim()
+      ? raw.projectId.trim()
+      : "proj_personal";
+  if (!id) return null;
+  const path = typeof raw.path === "string" && raw.path.trim() ? raw.path.trim() : null;
+  let status = normalizeEnvironmentStatus(raw.status);
+  if ((status === "ready" || status === "parked") && !path) {
+    status = "provisioning";
+  }
+  return {
+    id,
+    projectId,
+    hostId: typeof raw.hostId === "string" && raw.hostId.trim() ? raw.hostId.trim() : "host_local",
+    name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null,
+    path,
+    branchName: typeof raw.branchName === "string" && raw.branchName.trim() ? raw.branchName.trim() : null,
+    isWorktree: Boolean(raw.isWorktree),
+    ownerThreadId:
+      typeof raw.ownerThreadId === "string" && raw.ownerThreadId.trim()
+        ? raw.ownerThreadId.trim()
+        : null,
+    status,
+    reason: typeof raw.statusMessage === "string" && raw.statusMessage.trim() ? raw.statusMessage.trim() : null,
   };
 }
 

@@ -101,6 +101,32 @@ snap_unauth=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api
 [ "$snap_unauth" = "401" ] || { echo "Expected 401 on unauthenticated snapshot, got $snap_unauth" >&2; exit 1; }
 echo "handoff + auth gates OK (token len=${#DTOK})"
 
+echo "=== 7. SQLite -> SpacetimeDB consolidator + upstream auditor check ==="
+python3 - "$TMPDIR/fixture.sqlite" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("""
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, git_remote_url TEXT, default_branch TEXT);
+CREATE TABLE environments (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, host_id TEXT NOT NULL, name TEXT, path TEXT, branch_name TEXT, is_worktree INTEGER, owner_thread_id TEXT, status TEXT, status_message TEXT, teardown_status TEXT, teardown_message TEXT, parked_at INTEGER);
+CREATE TABLE threads (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT, status TEXT NOT NULL, parent_thread_id TEXT, archived_at INTEGER, deleted_at INTEGER);
+CREATE TABLE events (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL, payload TEXT, created_at INTEGER);
+CREATE TABLE queued_thread_messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, content TEXT NOT NULL, sender_thread_id TEXT, model TEXT, sort_key TEXT NOT NULL, send_at INTEGER, waiting_on TEXT, claim_token TEXT, claimed_at INTEGER, failure_reason TEXT);
+CREATE TABLE pending_interactions (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, origin_kind TEXT, provider_id TEXT, plugin_id TEXT, payload TEXT, status TEXT, resolution TEXT, status_reason TEXT, expires_at INTEGER);
+CREATE TABLE cloudroom_commands (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, command TEXT NOT NULL, input TEXT, state TEXT);
+INSERT INTO projects VALUES ('proj_1', 'Cloudroom', 'https://github.com/PseudoMotivated/cloudroom', 'main');
+INSERT INTO environments VALUES ('env_1', 'proj_1', 'host_1', 'main', '/work/cr', 'main', 0, NULL, 'ready', NULL, NULL, NULL, NULL);
+INSERT INTO threads VALUES ('thr_1', 'proj_1', 'Consolidate', 'active', NULL, NULL, NULL);
+INSERT INTO events VALUES (1, 'thr_1', 1, 'user_message', '{"text":"hello"}', 1000);
+INSERT INTO queued_thread_messages VALUES ('qm_1', 'thr_1', 'follow up', NULL, 'gemini', '0001', NULL, NULL, NULL, NULL, NULL);
+INSERT INTO pending_interactions VALUES ('int_1', 'thr_1', 'provider', 'acp', NULL, '{"q":"ok?"}', 'pending', NULL, NULL, NULL);
+INSERT INTO cloudroom_commands VALUES ('cmd_1', 'thr_1', 'prompt', '{"text":"hi"}', 'sending');
+""")
+c.commit()
+c.close()
+PY
+bash "$REPO_ROOT/selfhost/ops/consolidate-to-stdb.sh" --db "$TMPDIR/fixture.sqlite" --dry-run | python3 -c 'import sys,json; d=json.load(sys.stdin); ex=d["extracted"]; assert all(ex[k]==1 for k in ex), ex; print("consolidator dry-run OK:", ex)'
+bash "$REPO_ROOT/selfhost/ops/upstream-consolidation-check.sh" --json | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["patchClean"] and d["coreZeroDiff"]; print("upstream check OK:", d["consolidation"]["consolidatedCount"], "of", d["consolidation"]["sqliteTableCount"], "SQLite tables consolidated")'
+
 kill "$SPID" 2>/dev/null || true
 wait "$SPID" 2>/dev/null || true
 rm -rf "$TMPDIR"

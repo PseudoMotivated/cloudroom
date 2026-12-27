@@ -1,6 +1,7 @@
 use cloudroom_selfhost_protocol::{
-    DesiredSandboxState, LoopMode, LoopRunState, RelayAction, RelayDeliveryState, SandboxLifecycle,
-    ThreadLifecycleState,
+    CloudCommandKind, CloudCommandState, DesiredSandboxState, EnvironmentLifecycle,
+    InteractionState, LoopMode, LoopRunState, QueuedMessageState, RelayAction, RelayDeliveryState,
+    SandboxLifecycle, ThreadLifecycleState,
 };
 use spacetimedb::ScheduleAt;
 
@@ -190,4 +191,71 @@ pub struct ThreadEvent {
     pub kind: String,
     pub payload_json: String,
     pub created_at_ms: i64,
+}
+
+// Phase-2A consolidated SQLite domain tables (explicit compile-time state machines).
+
+#[spacetimedb::table(accessor = environment_row, public)]
+#[derive(Debug, Clone)]
+pub struct EnvironmentRow {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub project_id: String,
+    pub host_id: String,
+    pub name: Option<String>,
+    pub branch_name: Option<String>,
+    pub is_worktree: bool,
+    pub owner_thread_id: Option<String>,
+    pub lifecycle: EnvironmentLifecycle,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = queued_message, public)]
+#[derive(Debug, Clone)]
+pub struct QueuedMessageRow {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub thread_id: String,
+    pub content: String,
+    pub sender_thread_id: Option<String>,
+    pub model: String,
+    pub sort_key: String,
+    pub send_at_ms: Option<i64>,
+    pub state: QueuedMessageState,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = pending_interaction, public)]
+#[derive(Debug, Clone)]
+pub struct PendingInteractionRow {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub thread_id: String,
+    pub origin_kind: String,
+    pub provider_id: Option<String>,
+    pub plugin_id: Option<String>,
+    pub payload_json: String,
+    pub state: InteractionState,
+    pub expires_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[spacetimedb::table(accessor = cloud_command, public)]
+#[derive(Debug, Clone)]
+pub struct CloudCommandRow {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub thread_id: String,
+    pub kind: CloudCommandKind,
+    pub input_json: String,
+    pub state: CloudCommandState,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
 }

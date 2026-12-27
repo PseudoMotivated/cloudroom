@@ -840,6 +840,620 @@ impl AutoDeletePolicy {
 }
 
 // ---------------------------------------------------------------------------
+// 7. Phase-2A Consolidation State Machines (SQLite -> SpacetimeDB)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle of a project workspace environment (consolidating SQLite `environments`).
+///
+/// Unrepresentable invalid states:
+/// - `Ready`/`Parked` must hold a non-empty workspace path.
+/// - `Provisioning`/`TearingDown`/`Removed` cannot hold a workspace path.
+/// - `Removed` is strictly terminal.
+#[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvironmentLifecycle {
+    Provisioning,
+    Ready(String),
+    Parked(String),
+    TearingDown,
+    Failed(String),
+    Removed,
+}
+
+impl EnvironmentLifecycle {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::Ready(_) => "ready",
+            Self::Parked(_) => "parked",
+            Self::TearingDown => "tearing_down",
+            Self::Failed(_) => "failed",
+            Self::Removed => "removed",
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Ready(p) | Self::Parked(p) => Some(p.as_str()),
+            Self::Provisioning | Self::TearingDown | Self::Failed(_) | Self::Removed => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), StateError> {
+        match self {
+            Self::Ready(p) | Self::Parked(p) => validate_non_empty("path", p),
+            Self::Failed(reason) => validate_non_empty("reason", reason),
+            Self::Provisioning | Self::TearingDown | Self::Removed => Ok(()),
+        }
+    }
+
+    pub fn transition(self, next: Self) -> Result<Self, StateError> {
+        next.validate()?;
+        if matches!(self, Self::Removed) && !matches!(next, Self::Removed) {
+            return Err(StateError::IllegalTransition {
+                from: self.label(),
+                to: next.label(),
+            });
+        }
+        Ok(next)
+    }
+
+    pub fn parse_parts(raw_status: &str, path: Option<&str>, reason: Option<&str>) -> Result<Self, StateError> {
+        let state = match raw_status.trim().to_ascii_lowercase().as_str() {
+            "provisioning" | "pending" => Self::Provisioning,
+            "ready" | "active" => Self::Ready(path.unwrap_or_default().trim().to_owned()),
+            "parked" | "sleeping" => Self::Parked(path.unwrap_or_default().trim().to_owned()),
+            "tearing_down" | "teardown" | "removing" => Self::TearingDown,
+            "failed" | "error" => Self::Failed(
+                reason
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("environment_failed")
+                    .to_owned(),
+            ),
+            "removed" | "deleted" => Self::Removed,
+            other => {
+                return Err(StateError::InvalidValue {
+                    field: "environment_status",
+                    reason: format!("unknown environment lifecycle {other:?}"),
+                });
+            }
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn to_sats_json(&self) -> Value {
+        match self {
+            Self::Provisioning => json!({ "Provisioning": [] }),
+            Self::Ready(path) => json!({ "Ready": path }),
+            Self::Parked(path) => json!({ "Parked": path }),
+            Self::TearingDown => json!({ "TearingDown": [] }),
+            Self::Failed(reason) => json!({ "Failed": reason }),
+            Self::Removed => json!({ "Removed": [] }),
+        }
+    }
+
+    pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
+        if let Some(obj) = v.as_object() {
+            if obj.contains_key("Provisioning") {
+                return Ok(Self::Provisioning);
+            }
+            if obj.contains_key("TearingDown") {
+                return Ok(Self::TearingDown);
+            }
+            if obj.contains_key("Removed") {
+                return Ok(Self::Removed);
+            }
+            if let Some(inner) = obj.get("Ready") {
+                let s = Self::Ready(extract_sats_field_str(inner, "path").unwrap_or_default());
+                s.validate()?;
+                return Ok(s);
+            }
+            if let Some(inner) = obj.get("Parked") {
+                let s = Self::Parked(extract_sats_field_str(inner, "path").unwrap_or_default());
+                s.validate()?;
+                return Ok(s);
+            }
+            if let Some(inner) = obj.get("Failed") {
+                let s = Self::Failed(extract_sats_field_str(inner, "reason").unwrap_or_default());
+                s.validate()?;
+                return Ok(s);
+            }
+        }
+        Err(StateError::Decode {
+            ty: "EnvironmentLifecycle",
+            reason: format!("unexpected encoding {v}"),
+        })
+    }
+}
+
+#[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimedMessage {
+    pub claim_token: String,
+    pub claimed_at_ms: i64,
+}
+
+/// Queue state for a deferred/queued thread message (consolidating SQLite `queued_thread_messages`).
+///
+/// Unrepresentable invalid states:
+/// - `Waiting` cannot carry a `claim_token`; `Claimed` requires non-empty `claim_token`.
+/// - `Waiting -> Dispatched` directly is forbidden (must be claimed first).
+/// - `Dispatched` and `Cancelled` are strictly terminal.
+#[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueuedMessageState {
+    Waiting(Option<String>),
+    Claimed(ClaimedMessage),
+    Dispatched,
+    Cancelled(String),
+    Failed(String),
+}
+
+impl QueuedMessageState {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Waiting(_) => "waiting",
+            Self::Claimed(_) => "claimed",
+            Self::Dispatched => "dispatched",
+            Self::Cancelled(_) => "cancelled",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), StateError> {
+        match self {
+            Self::Claimed(c) => validate_non_empty("claim_token", &c.claim_token),
+            Self::Cancelled(r) => validate_non_empty("reason", r),
+            Self::Failed(r) => validate_non_empty("reason", r),
+            Self::Waiting(_) | Self::Dispatched => Ok(()),
+        }
+    }
+
+    pub fn transition(self, next: Self) -> Result<Self, StateError> {
+        next.validate()?;
+        match (&self, &next) {
+            (Self::Waiting(_), Self::Waiting(_))
+            | (Self::Waiting(_), Self::Claimed(_))
+            | (Self::Waiting(_), Self::Cancelled(_))
+            | (Self::Waiting(_), Self::Failed(_))
+            | (Self::Claimed(_), Self::Dispatched)
+            | (Self::Claimed(_), Self::Waiting(_))
+            | (Self::Claimed(_), Self::Failed(_))
+            | (Self::Claimed(_), Self::Cancelled(_))
+            | (Self::Failed(_), Self::Waiting(_))
+            | (Self::Failed(_), Self::Cancelled(_)) => Ok(next),
+            _ => Err(StateError::IllegalTransition {
+                from: self.label(),
+                to: next.label(),
+            }),
+        }
+    }
+
+    pub fn to_sats_json(&self) -> Value {
+        match self {
+            Self::Waiting(reason) => json!({ "Waiting": sats_opt(reason.as_deref()) }),
+            Self::Claimed(c) => json!({
+                "Claimed": {
+                    "claim_token": c.claim_token,
+                    "claimed_at_ms": c.claimed_at_ms
+                }
+            }),
+            Self::Dispatched => json!({ "Dispatched": [] }),
+            Self::Cancelled(reason) => json!({ "Cancelled": reason }),
+            Self::Failed(reason) => json!({ "Failed": reason }),
+        }
+    }
+
+    pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
+        if let Some(obj) = v.as_object() {
+            if obj.contains_key("Dispatched") {
+                return Ok(Self::Dispatched);
+            }
+            if let Some(inner) = obj.get("Waiting") {
+                return Ok(Self::Waiting(
+                    parse_sats_opt(inner)
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                ));
+            }
+            if let Some(inner) = obj.get("Claimed") {
+                let claim_token = extract_sats_field_str(inner, "claim_token").unwrap_or_default();
+                let claimed_at_ms = extract_sats_field_i64(inner, "claimed_at_ms").unwrap_or(0);
+                let s = Self::Claimed(ClaimedMessage {
+                    claim_token,
+                    claimed_at_ms,
+                });
+                s.validate()?;
+                return Ok(s);
+            }
+            if let Some(inner) = obj.get("Cancelled") {
+                let s = Self::Cancelled(extract_sats_field_str(inner, "reason").unwrap_or_default());
+                s.validate()?;
+                return Ok(s);
+            }
+            if let Some(inner) = obj.get("Failed") {
+                let s = Self::Failed(extract_sats_field_str(inner, "reason").unwrap_or_default());
+                s.validate()?;
+                return Ok(s);
+            }
+        }
+        Err(StateError::Decode {
+            ty: "QueuedMessageState",
+            reason: format!("unexpected encoding {v}"),
+        })
+    }
+}
+
+/// Resolution state for a pending user interaction (consolidating SQLite `pending_interactions`).
+///
+/// Unrepresentable invalid states:
+/// - `Pending` cannot hold a resolution JSON payload.
+/// - `Resolved` must carry non-empty resolution JSON; `Cancelled` must carry a reason.
+/// - Terminal states (`Resolved`, `Expired`, `Cancelled`) cannot transition again.
+#[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InteractionState {
+    Pending,
+    Resolved(String),
+    Expired,
+    Cancelled(String),
+}
+
+impl InteractionState {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Resolved(_) => "resolved",
+            Self::Expired => "expired",
+            Self::Cancelled(_) => "cancelled",
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), StateError> {
+        match self {
+            Self::Resolved(json) => validate_non_empty("resolution", json),
+            Self::Cancelled(reason) => validate_non_empty("reason", reason),
+            Self::Pending | Self::Expired => Ok(()),
+        }
+    }
+
+    pub fn transition(self, next: Self) -> Result<Self, StateError> {
+        next.validate()?;
+        match (&self, &next) {
+            (Self::Pending, Self::Pending)
+            | (Self::Pending, Self::Resolved(_))
+            | (Self::Pending, Self::Expired)
+            | (Self::Pending, Self::Cancelled(_)) => Ok(next),
+            _ => Err(StateError::IllegalTransition {
+                from: self.label(),
+                to: next.label(),
+            }),
+        }
+    }
+
+    pub fn parse_parts(
+        raw_status: &str,
+        resolution: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Self, StateError> {
+        let state = match raw_status.trim().to_ascii_lowercase().as_str() {
+            "pending" | "open" => Self::Pending,
+            "resolved" | "answered" | "approved" => Self::Resolved(
+                resolution
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("{}")
+                    .to_owned(),
+            ),
+            "expired" | "timed_out" => Self::Expired,
+            "cancelled" | "canceled" | "dismissed" | "denied" => Self::Cancelled(
+                reason
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("cancelled")
+                    .to_owned(),
+            ),
+            other => {
+                return Err(StateError::InvalidValue {
+                    field: "interaction_status",
+                    reason: format!("unknown interaction status {other:?}"),
+                });
+            }
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn to_sats_json(&self) -> Value {
+        match self {
+            Self::Pending => json!({ "Pending": [] }),
+            Self::Resolved(res) => json!({ "Resolved": res }),
+            Self::Expired => json!({ "Expired": [] }),
+            Self::Cancelled(reason) => json!({ "Cancelled": reason }),
+        }
+    }
+
+    pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
+        if let Some(obj) = v.as_object() {
+            if obj.contains_key("Pending") {
+                return Ok(Self::Pending);
+            }
+            if obj.contains_key("Expired") {
+                return Ok(Self::Expired);
+            }
+            if let Some(inner) = obj.get("Resolved") {
+                let s = Self::Resolved(extract_sats_field_str(inner, "resolution").unwrap_or_default());
+                s.validate()?;
+                return Ok(s);
+            }
+            if let Some(inner) = obj.get("Cancelled") {
+                let s = Self::Cancelled(extract_sats_field_str(inner, "reason").unwrap_or_default());
+                s.validate()?;
+                return Ok(s);
+            }
+        }
+        Err(StateError::Decode {
+            ty: "InteractionState",
+            reason: format!("unexpected encoding {v}"),
+        })
+    }
+}
+
+/// Exhaustive Cloudroom command kind (matches `cloudroom_commands.command` in `gui/packages/db/src/schema.ts`).
+#[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudCommandKind {
+    Prompt,
+    Stop,
+    Resume,
+    Sleep,
+    Edit,
+    Cancel,
+    Reorder,
+    Steer,
+    Compact,
+    Clear,
+    Goal,
+    Rewind,
+    Attach,
+    Title,
+    Teleport,
+    SideChat,
+    Model,
+    UnarchiveSession,
+}
+
+impl CloudCommandKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Stop => "stop",
+            Self::Resume => "resume",
+            Self::Sleep => "sleep",
+            Self::Edit => "edit",
+            Self::Cancel => "cancel",
+            Self::Reorder => "reorder",
+            Self::Steer => "steer",
+            Self::Compact => "compact",
+            Self::Clear => "clear",
+            Self::Goal => "goal",
+            Self::Rewind => "rewind",
+            Self::Attach => "attach",
+            Self::Title => "title",
+            Self::Teleport => "teleport",
+            Self::SideChat => "side_chat",
+            Self::Model => "model",
+            Self::UnarchiveSession => "unarchive_session",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, StateError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prompt" => Ok(Self::Prompt),
+            "stop" => Ok(Self::Stop),
+            "resume" => Ok(Self::Resume),
+            "sleep" => Ok(Self::Sleep),
+            "edit" => Ok(Self::Edit),
+            "cancel" => Ok(Self::Cancel),
+            "reorder" => Ok(Self::Reorder),
+            "steer" => Ok(Self::Steer),
+            "compact" => Ok(Self::Compact),
+            "clear" => Ok(Self::Clear),
+            "goal" => Ok(Self::Goal),
+            "rewind" => Ok(Self::Rewind),
+            "attach" => Ok(Self::Attach),
+            "title" => Ok(Self::Title),
+            "teleport" => Ok(Self::Teleport),
+            "side_chat" => Ok(Self::SideChat),
+            "model" => Ok(Self::Model),
+            "unarchive_session" => Ok(Self::UnarchiveSession),
+            other => Err(StateError::InvalidValue {
+                field: "command_kind",
+                reason: format!("unknown cloud command kind {other:?}"),
+            }),
+        }
+    }
+
+    pub fn to_sats_json(self) -> Value {
+        let name = match self {
+            Self::Prompt => "Prompt",
+            Self::Stop => "Stop",
+            Self::Resume => "Resume",
+            Self::Sleep => "Sleep",
+            Self::Edit => "Edit",
+            Self::Cancel => "Cancel",
+            Self::Reorder => "Reorder",
+            Self::Steer => "Steer",
+            Self::Compact => "Compact",
+            Self::Clear => "Clear",
+            Self::Goal => "Goal",
+            Self::Rewind => "Rewind",
+            Self::Attach => "Attach",
+            Self::Title => "Title",
+            Self::Teleport => "Teleport",
+            Self::SideChat => "SideChat",
+            Self::Model => "Model",
+            Self::UnarchiveSession => "UnarchiveSession",
+        };
+        json!({ name: [] })
+    }
+
+    pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
+        if let Some(s) = v.as_str() {
+            return Self::parse(s);
+        }
+        if let Some(obj) = v.as_object() {
+            for (k, variant) in [
+                ("Prompt", Self::Prompt),
+                ("Stop", Self::Stop),
+                ("Resume", Self::Resume),
+                ("Sleep", Self::Sleep),
+                ("Edit", Self::Edit),
+                ("Cancel", Self::Cancel),
+                ("Reorder", Self::Reorder),
+                ("Steer", Self::Steer),
+                ("Compact", Self::Compact),
+                ("Clear", Self::Clear),
+                ("Goal", Self::Goal),
+                ("Rewind", Self::Rewind),
+                ("Attach", Self::Attach),
+                ("Title", Self::Title),
+                ("Teleport", Self::Teleport),
+                ("SideChat", Self::SideChat),
+                ("Model", Self::Model),
+                ("UnarchiveSession", Self::UnarchiveSession),
+            ] {
+                if obj.contains_key(k) {
+                    return Ok(variant);
+                }
+            }
+        }
+        Err(StateError::Decode {
+            ty: "CloudCommandKind",
+            reason: format!("unexpected encoding {v}"),
+        })
+    }
+}
+
+/// Execution state for a cloudroom command (consolidating SQLite `cloudroom_commands`).
+///
+/// Legal transitions:
+/// - `Sending -> Sending | Accepted | Applied | Failed(reason) | Cancelled`
+/// - `Accepted -> Applied | Failed(reason) | Cancelled`
+/// - `Applied`, `Failed`, `Cancelled` are strictly terminal.
+#[cfg_attr(feature = "stdb", derive(spacetimedb::SpacetimeType))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CloudCommandState {
+    Sending,
+    Accepted,
+    Applied,
+    Failed(String),
+    Cancelled,
+}
+
+impl CloudCommandState {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Sending => "sending",
+            Self::Accepted => "accepted",
+            Self::Applied => "applied",
+            Self::Failed(_) => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), StateError> {
+        match self {
+            Self::Failed(reason) => validate_non_empty("reason", reason),
+            Self::Sending | Self::Accepted | Self::Applied | Self::Cancelled => Ok(()),
+        }
+    }
+
+    pub fn transition(self, next: Self) -> Result<Self, StateError> {
+        next.validate()?;
+        match (&self, &next) {
+            (Self::Sending, Self::Sending)
+            | (Self::Sending, Self::Accepted)
+            | (Self::Sending, Self::Applied)
+            | (Self::Sending, Self::Failed(_))
+            | (Self::Sending, Self::Cancelled)
+            | (Self::Accepted, Self::Applied)
+            | (Self::Accepted, Self::Failed(_))
+            | (Self::Accepted, Self::Cancelled) => Ok(next),
+            _ => Err(StateError::IllegalTransition {
+                from: self.label(),
+                to: next.label(),
+            }),
+        }
+    }
+
+    pub fn parse_parts(raw_state: &str, reason: Option<&str>) -> Result<Self, StateError> {
+        let state = match raw_state.trim().to_ascii_lowercase().as_str() {
+            "sending" | "pending" | "queued" => Self::Sending,
+            "accepted" | "running" => Self::Accepted,
+            "applied" | "done" | "sent" | "completed" => Self::Applied,
+            "failed" | "error" => Self::Failed(
+                reason
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("command_failed")
+                    .to_owned(),
+            ),
+            "cancelled" | "canceled" => Self::Cancelled,
+            other => {
+                return Err(StateError::InvalidValue {
+                    field: "command_state",
+                    reason: format!("unknown cloud command state {other:?}"),
+                });
+            }
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub fn to_sats_json(&self) -> Value {
+        match self {
+            Self::Sending => json!({ "Sending": [] }),
+            Self::Accepted => json!({ "Accepted": [] }),
+            Self::Applied => json!({ "Applied": [] }),
+            Self::Failed(reason) => json!({ "Failed": reason }),
+            Self::Cancelled => json!({ "Cancelled": [] }),
+        }
+    }
+
+    pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
+        if let Some(obj) = v.as_object() {
+            if obj.contains_key("Sending") {
+                return Ok(Self::Sending);
+            }
+            if obj.contains_key("Accepted") {
+                return Ok(Self::Accepted);
+            }
+            if obj.contains_key("Applied") {
+                return Ok(Self::Applied);
+            }
+            if obj.contains_key("Cancelled") {
+                return Ok(Self::Cancelled);
+            }
+            if let Some(inner) = obj.get("Failed") {
+                let s = Self::Failed(extract_sats_field_str(inner, "reason").unwrap_or_default());
+                s.validate()?;
+                return Ok(s);
+            }
+        }
+        Err(StateError::Decode {
+            ty: "CloudCommandState",
+            reason: format!("unexpected encoding {v}"),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SATS-JSON helpers
 // ---------------------------------------------------------------------------
 
@@ -894,6 +1508,16 @@ fn extract_sats_field_bool(container: &Value, name: &str) -> Option<bool> {
         return arr.get(1).and_then(Value::as_bool);
     }
     container.as_bool()
+}
+
+fn extract_sats_field_i64(container: &Value, name: &str) -> Option<i64> {
+    if let Some(obj) = container.as_object() {
+        return obj.get(name).and_then(Value::as_i64);
+    }
+    if let Some(arr) = container.as_array() {
+        return arr.get(1).and_then(Value::as_i64);
+    }
+    container.as_i64()
 }
 
 #[cfg(test)]
@@ -1005,5 +1629,63 @@ mod tests {
                 .transition(ThreadLifecycleState::Deleted)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn phase2a_consolidation_state_machines_enforce_invariants() {
+        // EnvironmentLifecycle: Ready requires non-empty path; Removed is terminal
+        assert!(EnvironmentLifecycle::Ready("   ".into()).validate().is_err());
+        let env = EnvironmentLifecycle::Provisioning
+            .transition(EnvironmentLifecycle::Ready("/work/repo".into()))
+            .unwrap();
+        assert_eq!(
+            EnvironmentLifecycle::from_sats_json(&env.to_sats_json()).unwrap(),
+            env
+        );
+        let removed = env.transition(EnvironmentLifecycle::Removed).unwrap();
+        assert!(removed.transition(EnvironmentLifecycle::Ready("/x".into())).is_err());
+
+        // QueuedMessageState: Waiting -> Dispatched forbidden (must claim first); Dispatched terminal
+        assert!(
+            QueuedMessageState::Waiting(None)
+                .transition(QueuedMessageState::Dispatched)
+                .is_err()
+        );
+        let claimed = QueuedMessageState::Waiting(None)
+            .transition(QueuedMessageState::Claimed(ClaimedMessage {
+                claim_token: "tok_1".into(),
+                claimed_at_ms: 1000,
+            }))
+            .unwrap();
+        assert_eq!(
+            QueuedMessageState::from_sats_json(&claimed.to_sats_json()).unwrap(),
+            claimed
+        );
+        let dispatched = claimed.transition(QueuedMessageState::Dispatched).unwrap();
+        assert!(dispatched.transition(QueuedMessageState::Waiting(None)).is_err());
+
+        // InteractionState: Resolved requires non-empty JSON and is terminal
+        assert!(
+            InteractionState::Pending
+                .transition(InteractionState::Resolved("".into()))
+                .is_err()
+        );
+        let resolved = InteractionState::Pending
+            .transition(InteractionState::Resolved("{\"ok\":true}".into()))
+            .unwrap();
+        assert!(resolved.transition(InteractionState::Expired).is_err());
+
+        // CloudCommandState: Applied is terminal; Failed requires reason
+        assert!(
+            CloudCommandState::Sending
+                .transition(CloudCommandState::Failed("".into()))
+                .is_err()
+        );
+        let applied = CloudCommandState::Sending
+            .transition(CloudCommandState::Accepted)
+            .unwrap()
+            .transition(CloudCommandState::Applied)
+            .unwrap();
+        assert!(applied.transition(CloudCommandState::Cancelled).is_err());
     }
 }

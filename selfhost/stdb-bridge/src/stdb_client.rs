@@ -2,8 +2,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cloudroom_lxc_driver::BoxFuture;
 pub use cloudroom_selfhost_protocol::{
-    DesiredSandboxState, LoopMode, LoopRunState, RelayAction, RelayDeliveryState, SandboxLifecycle,
-    SandboxPort, StateError, ThreadLifecycleState, parse_sats_opt, sats_opt,
+    CloudCommandKind, CloudCommandState, DesiredSandboxState, EnvironmentLifecycle,
+    InteractionState, LoopMode, LoopRunState, QueuedMessageState, RelayAction, RelayDeliveryState,
+    SandboxLifecycle, SandboxPort, StateError, ThreadLifecycleState, parse_sats_opt, sats_opt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -161,6 +162,59 @@ pub struct ThreadEventRecord {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvironmentRowRecord {
+    pub id: String,
+    pub project_id: String,
+    pub host_id: String,
+    pub name: Option<String>,
+    pub branch_name: Option<String>,
+    pub is_worktree: bool,
+    pub owner_thread_id: Option<String>,
+    pub lifecycle: EnvironmentLifecycle,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedMessageRecord {
+    pub id: String,
+    pub thread_id: String,
+    pub content: String,
+    pub sender_thread_id: Option<String>,
+    pub model: String,
+    pub sort_key: String,
+    pub send_at_ms: Option<i64>,
+    pub state: QueuedMessageState,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingInteractionRecord {
+    pub id: String,
+    pub thread_id: String,
+    pub origin_kind: String,
+    pub provider_id: Option<String>,
+    pub plugin_id: Option<String>,
+    pub payload_json: String,
+    pub state: InteractionState,
+    pub expires_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudCommandRecord {
+    pub id: String,
+    pub thread_id: String,
+    pub kind: CloudCommandKind,
+    pub input_json: String,
+    pub state: CloudCommandState,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 pub trait StateStore: Send + Sync {
     fn get_config(&self, key: &str) -> BoxFuture<'_, Result<Option<String>, StoreError>>;
     fn set_config(&self, key: &str, value_json: &str) -> BoxFuture<'_, Result<(), StoreError>>;
@@ -247,6 +301,32 @@ pub trait StateStore: Send + Sync {
         sequence: u64,
         kind: &str,
         payload_json: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_environments(&self) -> BoxFuture<'_, Result<Vec<EnvironmentRowRecord>, StoreError>>;
+    fn upsert_environment(
+        &self,
+        record: EnvironmentRowRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_queued_messages(&self) -> BoxFuture<'_, Result<Vec<QueuedMessageRecord>, StoreError>>;
+    fn upsert_queued_message(
+        &self,
+        record: QueuedMessageRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_interactions(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<PendingInteractionRecord>, StoreError>>;
+    fn upsert_interaction(
+        &self,
+        record: PendingInteractionRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_cloud_commands(&self) -> BoxFuture<'_, Result<Vec<CloudCommandRecord>, StoreError>>;
+    fn upsert_cloud_command(
+        &self,
+        record: CloudCommandRecord,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 }
 
@@ -1108,6 +1188,231 @@ impl StateStore for SpacetimeStore {
             Ok(())
         })
     }
+
+    fn list_environments(&self) -> BoxFuture<'_, Result<Vec<EnvironmentRowRecord>, StoreError>> {
+        Box::pin(async move {
+            let rows = self
+                .sql("SELECT id, project_id, host_id, name, branch_name, is_worktree, owner_thread_id, lifecycle, created_at_ms, updated_at_ms FROM environment_row")
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some(id) = row_str(&row, "id") else {
+                    continue;
+                };
+                let lifecycle = row
+                    .get("lifecycle")
+                    .map(EnvironmentLifecycle::from_sats_json)
+                    .transpose()?
+                    .unwrap_or(EnvironmentLifecycle::Provisioning);
+                out.push(EnvironmentRowRecord {
+                    id,
+                    project_id: row_str(&row, "project_id").unwrap_or_default(),
+                    host_id: row_str(&row, "host_id").unwrap_or_default(),
+                    name: row_str(&row, "name"),
+                    branch_name: row_str(&row, "branch_name"),
+                    is_worktree: row_bool(&row, "is_worktree").unwrap_or(false),
+                    owner_thread_id: row_str(&row, "owner_thread_id"),
+                    lifecycle,
+                    created_at_ms: row_i64(&row, "created_at_ms").unwrap_or(0),
+                    updated_at_ms: row_i64(&row, "updated_at_ms").unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn upsert_environment(
+        &self,
+        record: EnvironmentRowRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            record.lifecycle.validate()?;
+            self.call_reducer(
+                "upsert_environment",
+                json!([
+                    record.id,
+                    record.project_id,
+                    record.host_id,
+                    sats_opt(record.name),
+                    sats_opt(record.branch_name),
+                    record.is_worktree,
+                    sats_opt(record.owner_thread_id),
+                    record.lifecycle.to_sats_json()
+                ]),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn list_queued_messages(&self) -> BoxFuture<'_, Result<Vec<QueuedMessageRecord>, StoreError>> {
+        Box::pin(async move {
+            let rows = self
+                .sql("SELECT id, thread_id, content, sender_thread_id, model, sort_key, send_at_ms, state, created_at_ms, updated_at_ms FROM queued_message")
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some(id) = row_str(&row, "id") else {
+                    continue;
+                };
+                let state = row
+                    .get("state")
+                    .map(QueuedMessageState::from_sats_json)
+                    .transpose()?
+                    .unwrap_or(QueuedMessageState::Waiting(None));
+                out.push(QueuedMessageRecord {
+                    id,
+                    thread_id: row_str(&row, "thread_id").unwrap_or_default(),
+                    content: row_str(&row, "content").unwrap_or_default(),
+                    sender_thread_id: row_str(&row, "sender_thread_id"),
+                    model: row_str(&row, "model").unwrap_or_default(),
+                    sort_key: row_str(&row, "sort_key").unwrap_or_default(),
+                    send_at_ms: row_i64(&row, "send_at_ms"),
+                    state,
+                    created_at_ms: row_i64(&row, "created_at_ms").unwrap_or(0),
+                    updated_at_ms: row_i64(&row, "updated_at_ms").unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn upsert_queued_message(
+        &self,
+        record: QueuedMessageRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            record.state.validate()?;
+            self.call_reducer(
+                "upsert_queued_message",
+                json!([
+                    record.id,
+                    record.thread_id,
+                    record.content,
+                    sats_opt(record.sender_thread_id),
+                    record.model,
+                    record.sort_key,
+                    sats_opt(record.send_at_ms),
+                    record.state.to_sats_json()
+                ]),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn list_interactions(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<PendingInteractionRecord>, StoreError>> {
+        Box::pin(async move {
+            let rows = self
+                .sql("SELECT id, thread_id, origin_kind, provider_id, plugin_id, payload_json, state, expires_at_ms, created_at_ms, updated_at_ms FROM pending_interaction")
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some(id) = row_str(&row, "id") else {
+                    continue;
+                };
+                let state = row
+                    .get("state")
+                    .map(InteractionState::from_sats_json)
+                    .transpose()?
+                    .unwrap_or(InteractionState::Pending);
+                out.push(PendingInteractionRecord {
+                    id,
+                    thread_id: row_str(&row, "thread_id").unwrap_or_default(),
+                    origin_kind: row_str(&row, "origin_kind").unwrap_or_else(|| "provider".to_owned()),
+                    provider_id: row_str(&row, "provider_id"),
+                    plugin_id: row_str(&row, "plugin_id"),
+                    payload_json: row_str(&row, "payload_json").unwrap_or_else(|| "{}".to_owned()),
+                    state,
+                    expires_at_ms: row_i64(&row, "expires_at_ms"),
+                    created_at_ms: row_i64(&row, "created_at_ms").unwrap_or(0),
+                    updated_at_ms: row_i64(&row, "updated_at_ms").unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn upsert_interaction(
+        &self,
+        record: PendingInteractionRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            record.state.validate()?;
+            self.call_reducer(
+                "upsert_interaction",
+                json!([
+                    record.id,
+                    record.thread_id,
+                    record.origin_kind,
+                    sats_opt(record.provider_id),
+                    sats_opt(record.plugin_id),
+                    record.payload_json,
+                    record.state.to_sats_json(),
+                    sats_opt(record.expires_at_ms)
+                ]),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn list_cloud_commands(&self) -> BoxFuture<'_, Result<Vec<CloudCommandRecord>, StoreError>> {
+        Box::pin(async move {
+            let rows = self
+                .sql("SELECT id, thread_id, kind, input_json, state, created_at_ms, updated_at_ms FROM cloud_command")
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some(id) = row_str(&row, "id") else {
+                    continue;
+                };
+                let kind = row
+                    .get("kind")
+                    .map(CloudCommandKind::from_sats_json)
+                    .transpose()?
+                    .unwrap_or(CloudCommandKind::Prompt);
+                let state = row
+                    .get("state")
+                    .map(CloudCommandState::from_sats_json)
+                    .transpose()?
+                    .unwrap_or(CloudCommandState::Sending);
+                out.push(CloudCommandRecord {
+                    id,
+                    thread_id: row_str(&row, "thread_id").unwrap_or_default(),
+                    kind,
+                    input_json: row_str(&row, "input_json").unwrap_or_else(|| "{}".to_owned()),
+                    state,
+                    created_at_ms: row_i64(&row, "created_at_ms").unwrap_or(0),
+                    updated_at_ms: row_i64(&row, "updated_at_ms").unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn upsert_cloud_command(
+        &self,
+        record: CloudCommandRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            record.state.validate()?;
+            self.call_reducer(
+                "upsert_cloud_command",
+                json!([
+                    record.id,
+                    record.thread_id,
+                    record.kind.to_sats_json(),
+                    record.input_json,
+                    record.state.to_sats_json()
+                ]),
+            )
+            .await?;
+            Ok(())
+        })
+    }
 }
 
 #[derive(Default)]
@@ -1127,6 +1432,10 @@ struct MemoryData {
     threads: BTreeMap<String, ThreadRowRecord>,
     thread_events: Vec<ThreadEventRecord>,
     next_thread_event_id: u64,
+    environments: BTreeMap<String, EnvironmentRowRecord>,
+    queued_messages: BTreeMap<String, QueuedMessageRecord>,
+    interactions: BTreeMap<String, PendingInteractionRecord>,
+    cloud_commands: BTreeMap<String, CloudCommandRecord>,
 }
 
 /// In-memory `StateStore` for standalone unit and router tests.
@@ -1579,5 +1888,167 @@ impl StateStore for MemoryStore {
             created_at_ms: now_ms(),
         });
         Box::pin(async move { Ok(()) })
+    }
+
+    fn list_environments(&self) -> BoxFuture<'_, Result<Vec<EnvironmentRowRecord>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .environments
+            .values()
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn upsert_environment(
+        &self,
+        record: EnvironmentRowRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let now = now_ms();
+        let res = (|| {
+            record.lifecycle.validate()?;
+            let mut data = self.inner.write().unwrap();
+            let (created_at_ms, next_lifecycle) = if let Some(existing) = data.environments.get(&record.id) {
+                let next = existing.lifecycle.clone().transition(record.lifecycle)?;
+                (existing.created_at_ms, next)
+            } else {
+                (now, record.lifecycle)
+            };
+            data.environments.insert(
+                record.id.clone(),
+                EnvironmentRowRecord {
+                    lifecycle: next_lifecycle,
+                    created_at_ms,
+                    updated_at_ms: now,
+                    ..record
+                },
+            );
+            Ok(())
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn list_queued_messages(&self) -> BoxFuture<'_, Result<Vec<QueuedMessageRecord>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .queued_messages
+            .values()
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn upsert_queued_message(
+        &self,
+        record: QueuedMessageRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let now = now_ms();
+        let res = (|| {
+            record.state.validate()?;
+            let mut data = self.inner.write().unwrap();
+            let (created_at_ms, next_state) = if let Some(existing) = data.queued_messages.get(&record.id) {
+                let next = existing.state.clone().transition(record.state)?;
+                (existing.created_at_ms, next)
+            } else {
+                (now, record.state)
+            };
+            data.queued_messages.insert(
+                record.id.clone(),
+                QueuedMessageRecord {
+                    state: next_state,
+                    created_at_ms,
+                    updated_at_ms: now,
+                    ..record
+                },
+            );
+            Ok(())
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn list_interactions(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<PendingInteractionRecord>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .interactions
+            .values()
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn upsert_interaction(
+        &self,
+        record: PendingInteractionRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let now = now_ms();
+        let res = (|| {
+            record.state.validate()?;
+            let mut data = self.inner.write().unwrap();
+            let (created_at_ms, next_state) = if let Some(existing) = data.interactions.get(&record.id) {
+                let next = existing.state.clone().transition(record.state)?;
+                (existing.created_at_ms, next)
+            } else {
+                (now, record.state)
+            };
+            data.interactions.insert(
+                record.id.clone(),
+                PendingInteractionRecord {
+                    state: next_state,
+                    created_at_ms,
+                    updated_at_ms: now,
+                    ..record
+                },
+            );
+            Ok(())
+        })();
+        Box::pin(async move { res })
+    }
+
+    fn list_cloud_commands(&self) -> BoxFuture<'_, Result<Vec<CloudCommandRecord>, StoreError>> {
+        let val = self
+            .inner
+            .read()
+            .unwrap()
+            .cloud_commands
+            .values()
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn upsert_cloud_command(
+        &self,
+        record: CloudCommandRecord,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let now = now_ms();
+        let res = (|| {
+            record.state.validate()?;
+            let mut data = self.inner.write().unwrap();
+            let (created_at_ms, next_state) = if let Some(existing) = data.cloud_commands.get(&record.id) {
+                let next = existing.state.clone().transition(record.state)?;
+                (existing.created_at_ms, next)
+            } else {
+                (now, record.state)
+            };
+            data.cloud_commands.insert(
+                record.id.clone(),
+                CloudCommandRecord {
+                    state: next_state,
+                    created_at_ms,
+                    updated_at_ms: now,
+                    ..record
+                },
+            );
+            Ok(())
+        })();
+        Box::pin(async move { res })
     }
 }

@@ -8,10 +8,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   StdbBridgeClient,
+  normalizeEnvironment,
   normalizeEvent,
   normalizeProject,
   normalizeThread,
+  type EnvironmentSummaryInput,
+  type ProjectSummaryInput,
   type ThreadEventInput,
+  type ThreadSummaryInput,
 } from "./sync.ts";
 
 interface MinimalPluginApi {
@@ -40,6 +44,9 @@ interface MinimalPluginApi {
   };
   sdk: {
     projects: {
+      list(opts?: Record<string, unknown>): Promise<unknown>;
+    };
+    environments?: {
       list(opts?: Record<string, unknown>): Promise<unknown>;
     };
     threads: {
@@ -179,32 +186,57 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
     }
   }
 
-  async function reconcileAll(): Promise<{ projects: number; threads: number; events: number }> {
+  async function reconcileAll(): Promise<{
+    projects: number;
+    environments: number;
+    threads: number;
+    events: number;
+  }> {
     const client = await getClient();
-    if (!client) return { projects: 0, threads: 0, events: 0 };
+    if (!client) return { projects: 0, environments: 0, threads: 0, events: 0 };
 
-    let projectsSynced = 0;
-    let threadsSynced = 0;
-    let eventsSynced = 0;
-
+    const projects: ProjectSummaryInput[] = [];
     const rawProjects = await room.sdk.projects.list({ includePersonal: true });
     for (const row of extractArray(rawProjects, ["projects", "items"])) {
       const normalized = normalizeProject(row);
-      if (!normalized) continue;
-      await client.syncProject(normalized);
-      projectsSynced += 1;
+      if (normalized) projects.push(normalized);
     }
 
+    const environments: EnvironmentSummaryInput[] = [];
+    if (room.sdk.environments?.list) {
+      try {
+        const rawEnvs = await room.sdk.environments.list({ limit: 500 });
+        for (const row of extractArray(rawEnvs, ["environments", "items"])) {
+          const normalized = normalizeEnvironment(row);
+          if (normalized) environments.push(normalized);
+        }
+      } catch (err) {
+        room.log.debug(
+          `STDB environment list skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const threads: ThreadSummaryInput[] = [];
     const rawThreads = await room.sdk.threads.list({ limit: 200, includeHidden: true });
     for (const row of extractArray(rawThreads, ["threads", "items"])) {
       const normalized = normalizeThread(row);
-      if (!normalized) continue;
-      await client.syncThread(normalized);
-      threadsSynced += 1;
-      eventsSynced += await syncThreadEvents(client, normalized.id);
+      if (normalized) threads.push(normalized);
     }
 
-    return { projects: projectsSynced, threads: threadsSynced, events: eventsSynced };
+    await client.consolidateBatch({ projects, environments, threads });
+
+    let eventsSynced = 0;
+    for (const t of threads) {
+      eventsSynced += await syncThreadEvents(client, t.id);
+    }
+
+    return {
+      projects: projects.length,
+      environments: environments.length,
+      threads: threads.length,
+      events: eventsSynced,
+    };
   }
 
   const unsubs: Array<() => void> = [];
@@ -258,7 +290,8 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
     summary: "Inspect and sync the self-hosted SpacetimeDB control plane",
     commands: [
       { name: "status", summary: "Show SpacetimeDB bridge health and counts", usage: "room-cli stdb status [--json]" },
-      { name: "sync", summary: "Force full project, thread, and event mirror to SpacetimeDB", usage: "room-cli stdb sync [--json]" },
+      { name: "sync", summary: "Force full project, environment, thread, and event mirror to SpacetimeDB", usage: "room-cli stdb sync [--json]" },
+      { name: "consolidate", summary: "Consolidate live Cloudroom state into SpacetimeDB (Phase 2A batch)", usage: "room-cli stdb consolidate [--json]" },
       { name: "sandboxes", summary: "List LXC sandboxes tracked in SpacetimeDB", usage: "room-cli stdb sandboxes [--json]" },
       { name: "loops", summary: "List SpacetimeDB-scheduled loops", usage: "room-cli stdb loops [--json]" },
     ],
@@ -270,11 +303,11 @@ export default async function plugin(room: MinimalPluginApi): Promise<void> {
         return { exitCode: 1, stderr: "SpacetimeDB sync plugin is disabled in settings.\n" };
       }
       try {
-        if (sub === "sync") {
+        if (sub === "sync" || sub === "consolidate") {
           const stats = await reconcileAll();
           const out = asJson
             ? JSON.stringify({ ok: true, ...stats }, null, 2)
-            : `Synced ${stats.projects} projects, ${stats.threads} threads, ${stats.events} events to SpacetimeDB.`;
+            : `Consolidated ${stats.projects} projects, ${stats.environments} environments, ${stats.threads} threads, ${stats.events} events into SpacetimeDB.`;
           return { exitCode: 0, stdout: `${out}\n` };
         }
         if (sub === "sandboxes" || sub === "loops") {

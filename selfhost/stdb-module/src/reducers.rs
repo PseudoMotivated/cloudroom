@@ -1,14 +1,18 @@
 use cloudroom_selfhost_protocol::{
-    DesiredSandboxState, LoopMode, LoopRunState, RelayAction, RelayDeliveryState, SandboxLifecycle,
-    SandboxPort, ThreadLifecycleState, validate_env_key, validate_env_value, validate_non_empty,
+    CloudCommandKind, CloudCommandState, DesiredSandboxState, EnvironmentLifecycle,
+    InteractionState, LoopMode, LoopRunState, QueuedMessageState, RelayAction, RelayDeliveryState,
+    SandboxLifecycle, SandboxPort, ThreadLifecycleState, validate_env_key, validate_env_value,
+    validate_non_empty,
 };
 use spacetimedb::{ReducerContext, ScheduleAt, Table, TimeDuration, Timestamp};
 
 use crate::tables::{
-    AutomationLoop, ConfigEntry, DiagnosticLog, EnvSecret, HistoryChunk, LoginEntry,
-    LoopRunOutbox, LoopSchedule, Project, RelayMessage, Sandbox, ThreadEvent, ThreadRow,
-    automation_loop, config_entry, diagnostic_log, env_secret, history_chunk, login_entry,
-    loop_run_outbox, loop_schedule, project, relay_message, sandbox, thread_event, thread_row,
+    AutomationLoop, CloudCommandRow, ConfigEntry, DiagnosticLog, EnvSecret, EnvironmentRow,
+    HistoryChunk, LoginEntry, LoopRunOutbox, LoopSchedule, PendingInteractionRow, Project,
+    QueuedMessageRow, RelayMessage, Sandbox, ThreadEvent, ThreadRow, automation_loop,
+    cloud_command, config_entry, diagnostic_log, env_secret, environment_row, history_chunk,
+    login_entry, loop_run_outbox, loop_schedule, pending_interaction, project, queued_message,
+    relay_message, sandbox, thread_event, thread_row,
 };
 
 pub fn timestamp_to_ms(ts: Timestamp) -> i64 {
@@ -606,6 +610,199 @@ pub fn append_thread_event(
         payload_json,
         created_at_ms: timestamp_to_ms(ctx.timestamp),
     });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Phase-2A Consolidated SQLite Domain Reducers
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+#[spacetimedb::reducer]
+pub fn upsert_environment(
+    ctx: &ReducerContext,
+    id: String,
+    project_id: String,
+    host_id: String,
+    name: Option<String>,
+    branch_name: Option<String>,
+    is_worktree: bool,
+    owner_thread_id: Option<String>,
+    lifecycle: EnvironmentLifecycle,
+) -> Result<(), String> {
+    validate_non_empty("id", &id).map_err(map_err)?;
+    validate_non_empty("project_id", &project_id).map_err(map_err)?;
+    validate_non_empty("host_id", &host_id).map_err(map_err)?;
+    lifecycle.validate().map_err(map_err)?;
+
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    if let Some(existing) = ctx.db.environment_row().id().find(&id) {
+        let next = existing.lifecycle.transition(lifecycle).map_err(map_err)?;
+        ctx.db.environment_row().id().update(EnvironmentRow {
+            id,
+            project_id,
+            host_id,
+            name,
+            branch_name,
+            is_worktree,
+            owner_thread_id,
+            lifecycle: next,
+            created_at_ms: existing.created_at_ms,
+            updated_at_ms: now_ms,
+        });
+    } else {
+        ctx.db.environment_row().insert(EnvironmentRow {
+            id,
+            project_id,
+            host_id,
+            name,
+            branch_name,
+            is_worktree,
+            owner_thread_id,
+            lifecycle,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[spacetimedb::reducer]
+pub fn upsert_queued_message(
+    ctx: &ReducerContext,
+    id: String,
+    thread_id: String,
+    content: String,
+    sender_thread_id: Option<String>,
+    model: String,
+    sort_key: String,
+    send_at_ms: Option<i64>,
+    state: QueuedMessageState,
+) -> Result<(), String> {
+    validate_non_empty("id", &id).map_err(map_err)?;
+    validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
+    validate_non_empty("sort_key", &sort_key).map_err(map_err)?;
+    state.validate().map_err(map_err)?;
+
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    if let Some(existing) = ctx.db.queued_message().id().find(&id) {
+        let next = existing.state.transition(state).map_err(map_err)?;
+        ctx.db.queued_message().id().update(QueuedMessageRow {
+            id,
+            thread_id,
+            content,
+            sender_thread_id,
+            model,
+            sort_key,
+            send_at_ms,
+            state: next,
+            created_at_ms: existing.created_at_ms,
+            updated_at_ms: now_ms,
+        });
+    } else {
+        ctx.db.queued_message().insert(QueuedMessageRow {
+            id,
+            thread_id,
+            content,
+            sender_thread_id,
+            model,
+            sort_key,
+            send_at_ms,
+            state,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[spacetimedb::reducer]
+pub fn upsert_interaction(
+    ctx: &ReducerContext,
+    id: String,
+    thread_id: String,
+    origin_kind: String,
+    provider_id: Option<String>,
+    plugin_id: Option<String>,
+    payload_json: String,
+    state: InteractionState,
+    expires_at_ms: Option<i64>,
+) -> Result<(), String> {
+    validate_non_empty("id", &id).map_err(map_err)?;
+    validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
+    validate_non_empty("origin_kind", &origin_kind).map_err(map_err)?;
+    state.validate().map_err(map_err)?;
+
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    if let Some(existing) = ctx.db.pending_interaction().id().find(&id) {
+        let next = existing.state.transition(state).map_err(map_err)?;
+        ctx.db.pending_interaction().id().update(PendingInteractionRow {
+            id,
+            thread_id,
+            origin_kind,
+            provider_id,
+            plugin_id,
+            payload_json,
+            state: next,
+            expires_at_ms,
+            created_at_ms: existing.created_at_ms,
+            updated_at_ms: now_ms,
+        });
+    } else {
+        ctx.db.pending_interaction().insert(PendingInteractionRow {
+            id,
+            thread_id,
+            origin_kind,
+            provider_id,
+            plugin_id,
+            payload_json,
+            state,
+            expires_at_ms,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        });
+    }
+    Ok(())
+}
+
+#[spacetimedb::reducer]
+pub fn upsert_cloud_command(
+    ctx: &ReducerContext,
+    id: String,
+    thread_id: String,
+    kind: CloudCommandKind,
+    input_json: String,
+    state: CloudCommandState,
+) -> Result<(), String> {
+    validate_non_empty("id", &id).map_err(map_err)?;
+    validate_non_empty("thread_id", &thread_id).map_err(map_err)?;
+    state.validate().map_err(map_err)?;
+
+    let now_ms = timestamp_to_ms(ctx.timestamp);
+    if let Some(existing) = ctx.db.cloud_command().id().find(&id) {
+        let next = existing.state.transition(state).map_err(map_err)?;
+        ctx.db.cloud_command().id().update(CloudCommandRow {
+            id,
+            thread_id,
+            kind,
+            input_json,
+            state: next,
+            created_at_ms: existing.created_at_ms,
+            updated_at_ms: now_ms,
+        });
+    } else {
+        ctx.db.cloud_command().insert(CloudCommandRow {
+            id,
+            thread_id,
+            kind,
+            input_json,
+            state,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        });
+    }
     Ok(())
 }
 

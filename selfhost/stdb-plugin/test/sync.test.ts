@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
-import { StdbBridgeClient, normalizeEvent, normalizeProject, normalizeThread } from "../sync.ts";
+import {
+  StdbBridgeClient,
+  normalizeEnvironment,
+  normalizeEvent,
+  normalizeProject,
+  normalizeThread,
+} from "../sync.ts";
 
 describe("stdb-plugin sync normalizers and client", () => {
   it("normalizes Cloudroom project, thread, and event DTOs safely", () => {
@@ -20,6 +26,24 @@ describe("stdb-plugin sync normalizers and client", () => {
       normalizeThread({ id: "thr_2", projectId: "proj_1", status: "idle", archivedAt: 12345 })?.status,
       "archived",
     );
+
+    assert.deepEqual(
+      normalizeEnvironment({ id: "env_1", projectId: "proj_1", path: "/work/a", status: "ready", isWorktree: true }),
+      {
+        id: "env_1",
+        projectId: "proj_1",
+        hostId: "host_local",
+        name: null,
+        path: "/work/a",
+        branchName: null,
+        isWorktree: true,
+        ownerThreadId: null,
+        status: "ready",
+        reason: null,
+      },
+    );
+    // Ready without path downgrades to provisioning so invalid state is never sent
+    assert.equal(normalizeEnvironment({ id: "env_2", projectId: "proj_1", status: "ready" })?.status, "provisioning");
 
     assert.deepEqual(
       normalizeEvent("thr_1", { sequence: 7, type: "assistant_message", payload: { text: "ok" } }),
@@ -56,6 +80,26 @@ describe("stdb-plugin sync normalizers and client", () => {
         );
         return;
       }
+      if (req.url === "/api/stdb/consolidate/batch") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            consolidationPhase: "2A",
+            synced: {
+              projects: 1,
+              environments: 1,
+              threads: 1,
+              events: 0,
+              queuedMessages: 0,
+              interactions: 0,
+              commands: 0,
+            },
+            warnings: [],
+          }),
+        );
+        return;
+      }
       if (req.url === "/api/stdb/sync/event") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, synced: (body as { events: unknown[] }).events.length }));
@@ -82,10 +126,19 @@ describe("stdb-plugin sync normalizers and client", () => {
 
       const snap = await client.snapshot();
       assert.equal(snap.counts.projects, 1);
-      assert.equal(calls.length, 5);
+
+      const batch = await client.consolidateBatch({
+        projects: [{ id: "proj_1", name: "Cloudroom" }],
+        environments: [{ id: "env_1", projectId: "proj_1", path: "/work/a", status: "ready" }],
+        threads: [{ id: "thr_1", projectId: "proj_1", status: "active" }],
+      });
+      assert.equal(batch.consolidationPhase, "2A");
+      assert.equal(batch.synced.environments, 1);
+      assert.equal(calls.length, 6);
       assert.equal(calls[1].auth, "Bearer tok123");
       assert.equal(calls[2].url, "/api/stdb/sync/thread");
       assert.equal(calls[3].url, "/api/stdb/sync/event");
+      assert.equal(calls[5].url, "/api/stdb/consolidate/batch");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

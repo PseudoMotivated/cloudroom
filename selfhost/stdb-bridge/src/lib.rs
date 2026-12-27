@@ -132,6 +132,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/stdb/sync/project", post(stdb_sync::handle_sync_project))
         .route("/api/stdb/sync/thread", post(stdb_sync::handle_sync_thread))
         .route("/api/stdb/sync/event", post(stdb_sync::handle_sync_event))
+        .route("/api/stdb/sync/environment", post(stdb_sync::handle_sync_environment))
+        .route("/api/stdb/sync/queued-message", post(stdb_sync::handle_sync_queued_message))
+        .route("/api/stdb/sync/interaction", post(stdb_sync::handle_sync_interaction))
+        .route("/api/stdb/sync/command", post(stdb_sync::handle_sync_command))
+        .route("/api/stdb/consolidate/batch", post(stdb_sync::handle_consolidate_batch))
         .route("/api/stdb/snapshot", get(stdb_sync::handle_snapshot))
         .route("/api/stdb/threads/{id}/events", get(stdb_sync::handle_thread_events))
         .merge(file_upload_route)
@@ -1209,5 +1214,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resurrect.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn consolidate_batch_ingests_phase2a_domain_and_enforces_state_machines() {
+        let store = Arc::new(MemoryStore::new());
+        let driver = Arc::new(MockDriver::default());
+        let cfg = test_config(None);
+        let token = cfg.desktop_token.clone();
+        let base = spawn_router(Arc::new(AppState::new(cfg, store, driver))).await;
+        let client = reqwest::Client::new();
+
+        // Batch consolidate projects + environments + threads + events + queued + interactions + commands
+        let resp: Value = client
+            .post(format!("{base}/api/stdb/consolidate/batch"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "projects": [
+                    { "id": "proj_1", "name": "Cloudroom", "defaultBranch": "main" }
+                ],
+                "environments": [
+                    { "id": "env_1", "projectId": "proj_1", "hostId": "host_1", "path": "/work/cr", "status": "ready", "isWorktree": true }
+                ],
+                "threads": [
+                    { "id": "thr_1", "projectId": "proj_1", "title": "Consolidate", "status": "active" }
+                ],
+                "events": [
+                    { "threadId": "thr_1", "sequence": 1, "kind": "user_message", "payload": { "text": "go" } }
+                ],
+                "queuedMessages": [
+                    { "id": "qm_1", "threadId": "thr_1", "content": "next", "sortKey": "0001", "state": "waiting" }
+                ],
+                "interactions": [
+                    { "id": "int_1", "threadId": "thr_1", "originKind": "provider", "status": "pending", "payload": { "q": "ship?" } }
+                ],
+                "commands": [
+                    { "id": "cmd_1", "threadId": "thr_1", "command": "prompt", "state": "sending", "input": { "text": "hi" } }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["consolidationPhase"], "2A");
+        assert_eq!(resp["synced"]["environments"], 1);
+        assert_eq!(resp["synced"]["queuedMessages"], 1);
+        assert_eq!(resp["synced"]["interactions"], 1);
+        assert_eq!(resp["synced"]["commands"], 1);
+        assert_eq!(resp["warnings"].as_array().unwrap().len(), 0);
+
+        // Verify snapshot exposes all consolidated counts
+        let snap: Value = client
+            .get(format!("{base}/api/stdb/snapshot"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snap["counts"]["environments"], 1);
+        assert_eq!(snap["counts"]["queuedMessages"], 1);
+        assert_eq!(snap["counts"]["pendingInteractions"], 1);
+        assert_eq!(snap["counts"]["cloudCommands"], 1);
+
+        // Illegal transition on queued_message: Waiting -> Dispatched (must claim first) -> 409
+        let bad_qm = client
+            .post(format!("{base}/api/stdb/sync/queued-message"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "qm_1",
+                "threadId": "thr_1",
+                "content": "next",
+                "sortKey": "0001",
+                "state": "dispatched"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_qm.status(), StatusCode::CONFLICT);
+
+        // Resolve interaction then reject double resolution -> 409
+        let ok_res = client
+            .post(format!("{base}/api/stdb/sync/interaction"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "int_1",
+                "threadId": "thr_1",
+                "status": "resolved",
+                "resolution": "{\"approved\":true}"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+
+        let double_res = client
+            .post(format!("{base}/api/stdb/sync/interaction"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "int_1",
+                "threadId": "thr_1",
+                "status": "expired"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(double_res.status(), StatusCode::CONFLICT);
     }
 }
