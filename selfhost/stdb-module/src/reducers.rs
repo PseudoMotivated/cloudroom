@@ -95,9 +95,9 @@ pub fn validate_relay_status(status: &str) -> Result<(), String> {
 
 pub fn validate_loop_run_status(status: &str) -> Result<(), String> {
     match status {
-        "pending" | "dispatched" | "done" | "failed" => Ok(()),
+        "pending" | "dispatched" | "done" | "failed" | "skipped" => Ok(()),
         other => Err(format!(
-            "invalid loop run status {other:?}: expected \"pending\", \"dispatched\", \"done\", or \"failed\""
+            "invalid loop run status {other:?}: expected \"pending\", \"dispatched\", \"done\", \"failed\", or \"skipped\""
         )),
     }
 }
@@ -675,6 +675,16 @@ pub fn append_thread_event(
 ) -> Result<(), String> {
     validate_non_empty("thread_id", &thread_id)?;
     validate_non_empty("kind", &kind)?;
+
+    let already_exists = ctx
+        .db
+        .thread_event()
+        .thread_id()
+        .filter(&thread_id)
+        .any(|existing| existing.sequence == sequence);
+    if already_exists {
+        return Ok(());
+    }
 
     ctx.db.thread_event().insert(ThreadEvent {
         id: 0,

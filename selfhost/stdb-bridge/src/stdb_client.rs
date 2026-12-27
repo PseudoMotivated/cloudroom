@@ -119,6 +119,38 @@ pub struct RelayMessageRecord {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub repo_url: Option<String>,
+    pub default_branch: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadRowRecord {
+    pub id: String,
+    pub project_id: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub parent_thread_id: Option<String>,
+    pub sandbox_thread_id: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadEventRecord {
+    pub id: u64,
+    pub thread_id: String,
+    pub sequence: u64,
+    pub kind: String,
+    pub payload_json: String,
+    pub created_at_ms: i64,
+}
+
 pub trait StateStore: Send + Sync {
     fn get_config(&self, key: &str) -> BoxFuture<'_, Result<Option<String>, StoreError>>;
     fn set_config(&self, key: &str, value_json: &str) -> BoxFuture<'_, Result<(), StoreError>>;
@@ -190,6 +222,22 @@ pub trait StateStore: Send + Sync {
     fn append_diagnostic(
         &self,
         store_id: &str,
+        kind: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StoreError>>;
+    fn upsert_project(&self, record: ProjectRecord) -> BoxFuture<'_, Result<(), StoreError>>;
+    fn list_threads(&self) -> BoxFuture<'_, Result<Vec<ThreadRowRecord>, StoreError>>;
+    fn upsert_thread_row(&self, record: ThreadRowRecord) -> BoxFuture<'_, Result<(), StoreError>>;
+    fn list_thread_events(
+        &self,
+        thread_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<ThreadEventRecord>, StoreError>>;
+    fn append_thread_event(
+        &self,
+        thread_id: &str,
+        sequence: u64,
         kind: &str,
         payload_json: &str,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
@@ -929,6 +977,138 @@ impl StateStore for SpacetimeStore {
             Ok(())
         })
     }
+
+    fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StoreError>> {
+        Box::pin(async move {
+            let rows = self
+                .sql("SELECT id, name, repo_url, default_branch, created_at_ms, updated_at_ms FROM project")
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some(id) = row_str(&row, "id") else {
+                    continue;
+                };
+                out.push(ProjectRecord {
+                    id,
+                    name: row_str(&row, "name").unwrap_or_default(),
+                    repo_url: row_str(&row, "repo_url"),
+                    default_branch: row_str(&row, "default_branch"),
+                    created_at_ms: row_i64(&row, "created_at_ms").unwrap_or(0),
+                    updated_at_ms: row_i64(&row, "updated_at_ms").unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn upsert_project(&self, record: ProjectRecord) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.call_reducer(
+                "upsert_project",
+                json!([
+                    record.id,
+                    record.name,
+                    sats_opt(record.repo_url),
+                    sats_opt(record.default_branch)
+                ]),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn list_threads(&self) -> BoxFuture<'_, Result<Vec<ThreadRowRecord>, StoreError>> {
+        Box::pin(async move {
+            let rows = self
+                .sql("SELECT id, project_id, title, status, parent_thread_id, sandbox_thread_id, created_at_ms, updated_at_ms FROM thread_row")
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some(id) = row_str(&row, "id") else {
+                    continue;
+                };
+                out.push(ThreadRowRecord {
+                    id,
+                    project_id: row_str(&row, "project_id").unwrap_or_default(),
+                    title: row_str(&row, "title"),
+                    status: row_str(&row, "status").unwrap_or_else(|| "idle".to_owned()),
+                    parent_thread_id: row_str(&row, "parent_thread_id"),
+                    sandbox_thread_id: row_str(&row, "sandbox_thread_id"),
+                    created_at_ms: row_i64(&row, "created_at_ms").unwrap_or(0),
+                    updated_at_ms: row_i64(&row, "updated_at_ms").unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn upsert_thread_row(&self, record: ThreadRowRecord) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.call_reducer(
+                "upsert_thread_row",
+                json!([
+                    record.id,
+                    record.project_id,
+                    sats_opt(record.title),
+                    record.status,
+                    sats_opt(record.parent_thread_id),
+                    sats_opt(record.sandbox_thread_id)
+                ]),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn list_thread_events(
+        &self,
+        thread_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<ThreadEventRecord>, StoreError>> {
+        let tid = thread_id.to_owned();
+        Box::pin(async move {
+            let query = format!(
+                "SELECT id, thread_id, sequence, kind, payload_json, created_at_ms FROM thread_event WHERE thread_id = {}",
+                sql_quote(&tid)
+            );
+            let rows = self.sql(&query).await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some(id) = row_u64(&row, "id") else {
+                    continue;
+                };
+                out.push(ThreadEventRecord {
+                    id,
+                    thread_id: row_str(&row, "thread_id").unwrap_or_else(|| tid.clone()),
+                    sequence: row_u64(&row, "sequence").unwrap_or(0),
+                    kind: row_str(&row, "kind").unwrap_or_default(),
+                    payload_json: row_str(&row, "payload_json").unwrap_or_else(|| "{}".to_owned()),
+                    created_at_ms: row_i64(&row, "created_at_ms").unwrap_or(0),
+                });
+            }
+            out.sort_by_key(|e| e.sequence);
+            Ok(out)
+        })
+    }
+
+    fn append_thread_event(
+        &self,
+        thread_id: &str,
+        sequence: u64,
+        kind: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let thread_id = thread_id.to_owned();
+        let kind = kind.to_owned();
+        let payload_json = payload_json.to_owned();
+        Box::pin(async move {
+            self.call_reducer(
+                "append_thread_event",
+                json!([thread_id, sequence, kind, payload_json]),
+            )
+            .await?;
+            Ok(())
+        })
+    }
 }
 
 #[derive(Default)]
@@ -944,6 +1124,10 @@ struct MemoryData {
     outbox: Vec<LoopOutboxItem>,
     next_outbox_id: u64,
     diagnostics: Vec<(String, String, String)>,
+    projects: BTreeMap<String, ProjectRecord>,
+    threads: BTreeMap<String, ThreadRowRecord>,
+    thread_events: Vec<ThreadEventRecord>,
+    next_thread_event_id: u64,
 }
 
 /// In-memory `StateStore` for standalone unit and router tests.
@@ -1262,6 +1446,99 @@ impl StateStore for MemoryStore {
             kind.to_owned(),
             payload_json.to_owned(),
         ));
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StoreError>> {
+        let val = self.inner.read().unwrap().projects.values().cloned().collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn upsert_project(&self, record: ProjectRecord) -> BoxFuture<'_, Result<(), StoreError>> {
+        let now = now_ms();
+        let mut data = self.inner.write().unwrap();
+        let created_at_ms = data
+            .projects
+            .get(&record.id)
+            .map(|p| p.created_at_ms)
+            .unwrap_or(now);
+        data.projects.insert(
+            record.id.clone(),
+            ProjectRecord {
+                created_at_ms,
+                updated_at_ms: now,
+                ..record
+            },
+        );
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn list_threads(&self) -> BoxFuture<'_, Result<Vec<ThreadRowRecord>, StoreError>> {
+        let val = self.inner.read().unwrap().threads.values().cloned().collect();
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn upsert_thread_row(&self, record: ThreadRowRecord) -> BoxFuture<'_, Result<(), StoreError>> {
+        let now = now_ms();
+        let mut data = self.inner.write().unwrap();
+        let created_at_ms = data
+            .threads
+            .get(&record.id)
+            .map(|t| t.created_at_ms)
+            .unwrap_or(now);
+        data.threads.insert(
+            record.id.clone(),
+            ThreadRowRecord {
+                created_at_ms,
+                updated_at_ms: now,
+                ..record
+            },
+        );
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn list_thread_events(
+        &self,
+        thread_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<ThreadEventRecord>, StoreError>> {
+        let mut val: Vec<ThreadEventRecord> = self
+            .inner
+            .read()
+            .unwrap()
+            .thread_events
+            .iter()
+            .filter(|e| e.thread_id == thread_id)
+            .cloned()
+            .collect();
+        val.sort_by_key(|e| e.sequence);
+        Box::pin(async move { Ok(val) })
+    }
+
+    fn append_thread_event(
+        &self,
+        thread_id: &str,
+        sequence: u64,
+        kind: &str,
+        payload_json: &str,
+    ) -> BoxFuture<'_, Result<(), StoreError>> {
+        let mut data = self.inner.write().unwrap();
+        if data
+            .thread_events
+            .iter()
+            .any(|e| e.thread_id == thread_id && e.sequence == sequence)
+        {
+            return Box::pin(async move { Ok(()) });
+        }
+        data.next_thread_event_id += 1;
+        let id = data.next_thread_event_id;
+        data.thread_events.push(ThreadEventRecord {
+            id,
+            thread_id: thread_id.to_owned(),
+            sequence,
+            kind: kind.to_owned(),
+            payload_json: payload_json.to_owned(),
+            created_at_ms: now_ms(),
+        });
         Box::pin(async move { Ok(()) })
     }
 }

@@ -318,7 +318,7 @@ User=${SERVICE_USER}
 Group=${SERVICE_USER}
 WorkingDirectory=${REPO_ROOT}/gui/apps/server
 EnvironmentFile=${ENV_DIR}/gui.env
-ExecStart=${NODE_BIN} dist/index.mjs
+ExecStart=${NODE_BIN} dist/index.js
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
@@ -381,6 +381,9 @@ Host setup complete.
 
 Publish or update the SpacetimeDB control-plane module:
   spacetime publish --server ${STDB_URL} ${STDB_DB} --project-path ${STDB_MODULE_PATH}
+
+Install the zero-invasive SpacetimeDB sync plugin into Cloudroom GUI:
+  room-cli plugin install ${REPO_ROOT}/selfhost/stdb-plugin --yes
 
 Ensure host firewall allows TCP ${CTRL_PORT} only from cloudroom-br0 (${BRIDGE_GW}/24) and loopback, never WAN or tailnet.
 Never expose TCP 3000 (SpacetimeDB) or 39886 (GUI) outside loopback.

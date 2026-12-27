@@ -124,11 +124,48 @@ spacetime publish --server http://127.0.0.1:3000 cloudroom --project-path /opt/c
 
 ---
 
+## Strangler-Fig & Upstream Copy-Paste Maintainability
+
+Everything custom lives inside `selfhost/`:
+- **`core/` has 0 diff against `upstream/main`.**
+- **`gui/` has only 1 small 70-line patch** tracked at `selfhost/patches/gui-selfhost-bootstrap.patch` (zero-click `CLOUDROOM_SELFHOST_BOOTSTRAP=1` pairing).
+- **Project/thread/event mirroring to SpacetimeDB** runs as a standalone Cloudroom plugin (`selfhost/stdb-plugin/`), requiring **zero edits to upstream `gui/`**.
+
+### Pulling upstream updates (git merge OR raw copy-paste)
+
+```bash
+# Option 1: Git merge from davidondrej/cloudroom
+bash selfhost/ops/sync-upstream.sh --git
+
+# Option 2: Literal copy-paste of an upstream checkout/tarball
+bash selfhost/ops/sync-upstream.sh --copy-from /path/to/fresh-upstream-cloudroom
+
+# Verify everything end-to-end after syncing
+bash selfhost/ops/smoke-test.sh
+```
+
+### Installing the SpacetimeDB Mirror Plugin (optional, zero GUI diff)
+
+```bash
+room-cli plugin install /opt/cloudroom/selfhost/stdb-plugin --yes
+room-cli stdb status --json
+room-cli stdb sync --json
+```
+
+### Building all release artifacts in one command
+
+```bash
+bash selfhost/ops/build-all.sh              # bridge release binary + SpacetimeDB wasm32 + plugin tests
+bash selfhost/ops/build-all.sh --with-gui   # also builds headless Linux gui/apps/server + gui/apps/app (no Electron/Xvfb)
+```
+
+---
+
 ## Strangler-Fig Roadmap
 
-- **Phase 1 (Complete)**: SpacetimeDB schema/reducers (`selfhost/stdb-module/`), pure-Rust Incus/LXD driver (`selfhost/lxc-driver/`), pure-Rust compatibility bridge (`selfhost/stdb-bridge/` → `/usr/local/bin/cloudroom-stdb-bridge`), and zero-Node control-plane provisioning (`selfhost/ops/`).
-- **Phase 2 (Next)**: Connect `gui/` clients directly to SpacetimeDB subscriptions for thread/sandbox status and live event streams while keeping `cloudroom-stdb-bridge` serving Core callbacks (`10.244.0.1:9860/api/core`) and legacy HTTP endpoints.
-- **Phase 3 (Unshimming)**: Move remaining `gui/` mutations and auth/bootstrap flows directly onto SpacetimeDB reducers, shrinking `cloudroom-stdb-bridge` down to an internal LXC reconciler + Core relay daemon.
+- **Phase 1 (Complete)**: SpacetimeDB schema/reducers (`selfhost/stdb-module/`), pure-Rust Incus/LXD driver (`selfhost/lxc-driver/`), pure-Rust compatibility bridge (`selfhost/stdb-bridge/` → `/usr/local/bin/cloudroom-stdb-bridge`), zero-invasive live sync plugin (`selfhost/stdb-plugin/`), upstream copy-paste patch/scripts (`selfhost/patches/`, `selfhost/ops/`).
+- **Phase 2 (Optional)**: Point new external clients (CLI, custom dashboards, mobile shortcuts) straight at SpacetimeDB's live `project`, `thread_row`, `thread_event`, `sandbox`, and `automation_loop` tables.
+- **Phase 3 (Optional)**: Unshim individual UI panels onto SpacetimeDB subscriptions only where you want to own them, while keeping `core/` and `gui/` upstream-syncable.
 
 ---
 

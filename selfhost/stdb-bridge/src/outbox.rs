@@ -114,12 +114,14 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
         return;
     }
+    let mut woke = false;
     if status == SandboxState::Stopped {
         if let Err(err) = state.driver.start(&sandbox.sandbox_name).await {
             let res = json!({ "error": format!("failed to wake sandbox: {err}") }).to_string();
             let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
             return;
         }
+        woke = true;
         let _ = state
             .store
             .update_sandbox_state(
@@ -134,7 +136,7 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
     let (Some(session_id), Some(prompt_text)) =
         (sandbox.session_id.as_deref().filter(|s| !s.is_empty()), prompt)
     else {
-        let res = json!({ "woke": true, "dispatched": false, "reason": "missing_session_or_prompt" }).to_string();
+        let res = json!({ "woke": woke, "dispatched": false, "reason": "missing_session_or_prompt" }).to_string();
         let _ = state.store.ack_loop_run(item.id, "dispatched", Some(&res)).await;
         return;
     };
@@ -151,28 +153,42 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         "text": prompt_text
     });
 
-    match state
-        .http
-        .post(url)
-        .timeout(state.relay_timeout)
-        .bearer_auth(&sandbox.core_token)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            let res = json!({ "status": resp.status().as_u16(), "request_id": request_id }).to_string();
-            let _ = state.store.ack_loop_run(item.id, "dispatched", Some(&res)).await;
-        }
-        Ok(resp) => {
-            let code = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            let res = json!({ "status": code, "error": text }).to_string();
-            let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
-        }
-        Err(err) => {
-            let res = json!({ "error": err.to_string() }).to_string();
-            let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
+    let max_attempts = if woke {
+        state.wake_retry_count.max(1)
+    } else {
+        1
+    };
+
+    for attempt in 0..max_attempts {
+        match state
+            .http
+            .post(&url)
+            .timeout(state.relay_timeout)
+            .bearer_auth(&sandbox.core_token)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let res = json!({ "status": resp.status().as_u16(), "request_id": request_id, "woke": woke }).to_string();
+                let _ = state.store.ack_loop_run(item.id, "dispatched", Some(&res)).await;
+                return;
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                let res = json!({ "status": code, "error": text }).to_string();
+                let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
+                return;
+            }
+            Err(err) if attempt + 1 < max_attempts && err.is_connect() => {
+                tokio::time::sleep(state.wake_retry_delay).await;
+            }
+            Err(err) => {
+                let res = json!({ "error": err.to_string() }).to_string();
+                let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
+                return;
+            }
         }
     }
 }

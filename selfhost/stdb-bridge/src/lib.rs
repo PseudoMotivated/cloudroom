@@ -4,12 +4,13 @@ pub mod core_api;
 pub mod desktop;
 pub mod outbox;
 pub mod stdb_client;
+pub mod stdb_sync;
 
 use crate::config::BridgeConfig;
 use crate::stdb_client::StateStore;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use cloudroom_lxc_driver::SandboxDriver;
 use http::StatusCode;
@@ -128,6 +129,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health_handler).head(health_handler))
         .route("/healthz", get(health_handler).head(health_handler))
         .route("/loops/templates.json", get(desktop::loop_templates))
+        .route("/api/stdb/sync/project", post(stdb_sync::handle_sync_project))
+        .route("/api/stdb/sync/thread", post(stdb_sync::handle_sync_thread))
+        .route("/api/stdb/sync/event", post(stdb_sync::handle_sync_event))
+        .route("/api/stdb/snapshot", get(stdb_sync::handle_snapshot))
+        .route("/api/stdb/threads/{id}/events", get(stdb_sync::handle_thread_events))
         .merge(file_upload_route)
         .merge(core_route)
         .route("/api/desktop/{*route}", any(desktop::handle_desktop_route))
@@ -853,5 +859,200 @@ mod tests {
         let gone_body: Value = gone.json().await.unwrap();
         assert_eq!(gone_body["error"], PARENT_ON_COMPUTER);
         let _ = PARENT_BUSY;
+    }
+
+    #[tokio::test]
+    async fn stdb_sync_api_mirrors_projects_threads_events_and_snapshot() {
+        let store = Arc::new(MemoryStore::new());
+        let driver = Arc::new(MockDriver::default());
+        let cfg = test_config(None);
+        let token = cfg.desktop_token.clone();
+        let state = Arc::new(AppState::new(cfg, store.clone(), driver));
+        let base = spawn_router(state).await;
+        let client = reqwest::Client::new();
+
+        // Unauthorized without token
+        let unauth = client
+            .get(format!("{base}/api/stdb/snapshot"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Sync project
+        let p = client
+            .post(format!("{base}/api/stdb/sync/project"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "proj_1",
+                "name": "Cloudroom",
+                "repoUrl": "https://github.com/PseudoMotivated/cloudroom",
+                "defaultBranch": "main"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p.status(), StatusCode::OK);
+
+        // Sync thread
+        let t = client
+            .post(format!("{base}/api/stdb/sync/thread"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "thr_1",
+                "projectId": "proj_1",
+                "title": "Build STDB",
+                "status": "active"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(t.status(), StatusCode::OK);
+
+        // Sync event batch + duplicate sequence idempotency
+        let e = client
+            .post(format!("{base}/api/stdb/sync/event"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "events": [
+                    { "threadId": "thr_1", "sequence": 1, "kind": "user_message", "payload": { "text": "hi" } },
+                    { "threadId": "thr_1", "sequence": 2, "kind": "assistant_message", "payload": { "text": "hello" } },
+                    { "threadId": "thr_1", "sequence": 1, "kind": "user_message", "payload": { "text": "dup" } }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(e.status(), StatusCode::OK);
+
+        // Verify snapshot + events deduplication
+        let snap: Value = client
+            .get(format!("{base}/api/stdb/snapshot"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snap["counts"]["projects"], 1);
+        assert_eq!(snap["counts"]["threads"], 1);
+
+        let evs: Value = client
+            .get(format!("{base}/api/stdb/threads/thr_1/events"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(evs["events"].as_array().unwrap().len(), 2);
+        assert_eq!(evs["events"][0]["sequence"], 1);
+        assert_eq!(evs["events"][1]["sequence"], 2);
+    }
+
+    #[tokio::test]
+    async fn outbox_wakes_stopped_sandbox_dispatches_prompt_and_skips_paused_loop() {
+        let received = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let rec_clone = received.clone();
+        let target_app = Router::new().route(
+            "/v1/sessions/{id}/relay",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let rec = rec_clone.clone();
+                async move {
+                    rec.lock().unwrap().push(body);
+                    (StatusCode::OK, axum::Json(json!({ "ok": true })))
+                }
+            }),
+        );
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+        let target_base = format!("http://{target_addr}");
+
+        let store = Arc::new(MemoryStore::new());
+        let driver = Arc::new(MockDriver::default());
+        let now = now_ms();
+
+        store
+            .upsert_sandbox(SandboxRecord {
+                thread_id: "thr_loop".to_owned(),
+                sandbox_name: "room-thr-loop".to_owned(),
+                store_id: "st_loop".to_owned(),
+                core_port: 20_020,
+                core_url: target_base,
+                core_token: "loop-core-tok".to_owned(),
+                session_id: Some("cr_loop_sess".to_owned()),
+                parent_thread_id: None,
+                environment_id: None,
+                secrets: None,
+                allow_mac: true,
+                gpu_attached: false,
+                desired_state: "stopped".to_owned(),
+                actual_state: "stopped".to_owned(),
+                generation: 1,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+            .await
+            .unwrap();
+        driver.set_status("room-thr-loop", SandboxState::Stopped);
+
+        store
+            .upsert_loop(crate::stdb_client::LoopRecord {
+                id: "loop_active".to_owned(),
+                project_id: "proj_1".to_owned(),
+                name: "Health Check".to_owned(),
+                schedule: json!({ "every": "15m" }).as_object().unwrap().clone(),
+                payload: json!({ "thread_id": "thr_loop", "prompt": "check health" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                interval_secs: Some(900),
+                paused: false,
+                last_run_at_ms: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_loop(crate::stdb_client::LoopRecord {
+                id: "loop_paused".to_owned(),
+                project_id: "proj_1".to_owned(),
+                name: "Paused Loop".to_owned(),
+                schedule: json!({ "every": "15m" }).as_object().unwrap().clone(),
+                payload: json!({ "thread_id": "thr_loop", "prompt": "should not run" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                interval_secs: Some(900),
+                paused: true,
+                last_run_at_ms: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+            .await
+            .unwrap();
+
+        let id1 = store.push_outbox("loop_active", "{}");
+        let id2 = store.push_outbox("loop_paused", "{}");
+
+        let state = Arc::new(AppState::new(test_config(None), store.clone(), driver.clone()));
+        let count = crate::outbox::process_outbox_once(&state).await;
+        assert_eq!(count, 2);
+        assert_eq!(driver.starts(), vec!["room-thr-loop"]);
+
+        let sent = received.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["action"], "tell");
+        assert_eq!(sent[0]["text"], "check health");
+
+        let items = store.outbox_items();
+        assert_eq!(items.iter().find(|i| i.id == id1).unwrap().status, "dispatched");
+        assert_eq!(items.iter().find(|i| i.id == id2).unwrap().status, "skipped");
     }
 }
