@@ -225,12 +225,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudroom-selfhost-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "spacetimedb",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "cloudroom-stdb-bridge"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "cloudroom-lxc-driver",
+ "cloudroom-selfhost-protocol",
  "flate2",
  "hex",
  "http",
@@ -249,6 +260,7 @@ dependencies = [
 name = "cloudroom-stdb-module"
 version = "0.1.0"
 dependencies = [
+ "cloudroom-selfhost-protocol",
  "log",
  "spacetimedb",
 ]

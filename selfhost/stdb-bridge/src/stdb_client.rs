@@ -1,6 +1,10 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cloudroom_lxc_driver::BoxFuture;
+pub use cloudroom_selfhost_protocol::{
+    DesiredSandboxState, LoopMode, LoopRunState, RelayAction, RelayDeliveryState, SandboxLifecycle,
+    SandboxPort, StateError, ThreadLifecycleState, parse_sats_opt, sats_opt,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -43,6 +47,8 @@ pub fn unix_ms_to_iso8601(ms: i64) -> String {
 pub enum StoreError {
     #[error("chunk_exists: {0}")]
     ChunkExists(String),
+    #[error("state transition error: {0}")]
+    InvalidState(#[from] StateError),
     #[error("http error talking to SpacetimeDB: {0}")]
     Http(#[from] reqwest::Error),
     #[error("SpacetimeDB returned status {status}: {body}")]
@@ -58,20 +64,26 @@ pub struct SandboxRecord {
     pub thread_id: String,
     pub sandbox_name: String,
     pub store_id: String,
-    pub core_port: u16,
+    pub core_port: SandboxPort,
     pub core_url: String,
     pub core_token: String,
-    pub session_id: Option<String>,
     pub parent_thread_id: Option<String>,
     pub environment_id: Option<String>,
     pub secrets: Option<Vec<String>>,
     pub allow_mac: bool,
     pub gpu_attached: bool,
-    pub desired_state: String,
-    pub actual_state: String,
+    pub desired_state: DesiredSandboxState,
+    pub lifecycle: SandboxLifecycle,
     pub generation: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+impl SandboxRecord {
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        self.lifecycle.session_id()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -91,8 +103,7 @@ pub struct LoopRecord {
     pub name: String,
     pub schedule: Map<String, Value>,
     pub payload: Map<String, Value>,
-    pub interval_secs: Option<u64>,
-    pub paused: bool,
+    pub mode: LoopMode,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub last_run_at_ms: Option<i64>,
@@ -102,9 +113,9 @@ pub struct LoopRecord {
 pub struct LoopOutboxItem {
     pub id: u64,
     pub loop_id: String,
+    pub fired_at_ms: i64,
     pub payload_json: String,
-    pub status: String,
-    pub result_json: Option<String>,
+    pub state: LoopRunState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -113,10 +124,9 @@ pub struct RelayMessageRecord {
     pub from_thread_id: String,
     pub to_thread_id: String,
     pub request_id: String,
-    pub action: String,
+    pub action: RelayAction,
     pub payload_json: String,
-    pub status: String,
-    pub error: Option<String>,
+    pub delivery: RelayDeliveryState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,7 +144,7 @@ pub struct ThreadRowRecord {
     pub id: String,
     pub project_id: String,
     pub title: Option<String>,
-    pub status: String,
+    pub status: ThreadLifecycleState,
     pub parent_thread_id: Option<String>,
     pub sandbox_thread_id: Option<String>,
     pub created_at_ms: i64,
@@ -174,9 +184,8 @@ pub trait StateStore: Send + Sync {
     fn update_sandbox_state(
         &self,
         thread_id: &str,
-        desired_state: &str,
-        actual_state: &str,
-        session_id: Option<&str>,
+        desired_state: DesiredSandboxState,
+        lifecycle: SandboxLifecycle,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
     fn delete_sandbox(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, StoreError>>;
 
@@ -196,14 +205,13 @@ pub trait StateStore: Send + Sync {
         from_thread_id: &str,
         to_thread_id: &str,
         request_id: &str,
-        action: &str,
+        action: RelayAction,
         payload_json: &str,
     ) -> BoxFuture<'_, Result<Option<u64>, StoreError>>;
     fn ack_relay(
         &self,
         id: u64,
-        status: &str,
-        error: Option<&str>,
+        delivery: RelayDeliveryState,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
     fn list_loops(&self) -> BoxFuture<'_, Result<Vec<LoopRecord>, StoreError>>;
@@ -215,8 +223,7 @@ pub trait StateStore: Send + Sync {
     fn ack_loop_run(
         &self,
         id: u64,
-        status: &str,
-        result_json: Option<&str>,
+        next_state: LoopRunState,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
 
     fn append_diagnostic(
@@ -241,31 +248,6 @@ pub trait StateStore: Send + Sync {
         kind: &str,
         payload_json: &str,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
-}
-
-/// Encode an `Option<T>` using SpacetimeDB SATS-JSON tagged-sum representation.
-pub fn sats_opt<T: Serialize>(value: Option<T>) -> Value {
-    match value {
-        Some(v) => json!({ "some": v }),
-        None => json!({ "none": [] }),
-    }
-}
-
-/// Decode a SpacetimeDB SATS-JSON `Option<T>` (`{"some": v}` / `{"none": []}` / `null`).
-pub fn parse_sats_opt(value: &Value) -> Option<&Value> {
-    match value {
-        Value::Null => None,
-        Value::Object(map) => {
-            if let Some(inner) = map.get("some") {
-                Some(inner)
-            } else if map.contains_key("none") {
-                None
-            } else {
-                Some(value)
-            }
-        }
-        other => Some(other),
-    }
 }
 
 pub fn parse_sats_bytes(value: &Value) -> Result<Vec<u8>, StoreError> {
@@ -392,21 +374,29 @@ fn row_to_sandbox(row: &HashMap<String, Value>) -> Result<SandboxRecord, StoreEr
         .ok_or_else(|| StoreError::Decode("sandbox row missing sandbox_name".to_owned()))?;
     let store_id = row_str(row, "store_id")
         .ok_or_else(|| StoreError::Decode("sandbox row missing store_id".to_owned()))?;
-    let core_port = row_u64(row, "core_port")
+    let raw_port = row_u64(row, "core_port")
         .and_then(|p| u16::try_from(p).ok())
         .ok_or_else(|| StoreError::Decode("sandbox row missing valid core_port".to_owned()))?;
+    let core_port = SandboxPort::new(raw_port)?;
     let core_url = row_str(row, "core_url")
-        .unwrap_or_else(|| format!("http://127.0.0.1:{core_port}"));
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", core_port.get()));
     let core_token = row_str(row, "core_token")
         .ok_or_else(|| StoreError::Decode("sandbox row missing core_token".to_owned()))?;
-    let session_id = row_str(row, "session_id").filter(|s| !s.is_empty());
     let parent_thread_id = row_str(row, "parent_thread_id").filter(|s| !s.is_empty());
     let environment_id = row_str(row, "environment_id").filter(|s| !s.is_empty());
     let secrets = parse_secrets_json(row_str(row, "secrets_json"));
     let allow_mac = row_bool(row, "allow_mac").unwrap_or(true);
     let gpu_attached = row_bool(row, "gpu_attached").unwrap_or(false);
-    let desired_state = row_str(row, "desired_state").unwrap_or_else(|| "stopped".to_owned());
-    let actual_state = row_str(row, "actual_state").unwrap_or_else(|| "stopped".to_owned());
+    let desired_state = row
+        .get("desired_state")
+        .map(DesiredSandboxState::from_sats_json)
+        .transpose()?
+        .unwrap_or(DesiredSandboxState::Stopped);
+    let lifecycle = row
+        .get("lifecycle")
+        .map(SandboxLifecycle::from_sats_json)
+        .transpose()?
+        .ok_or_else(|| StoreError::Decode("sandbox row missing lifecycle".to_owned()))?;
     let generation = row_u64(row, "generation").unwrap_or(1);
     let created_at_ms = row_i64(row, "created_at_ms")
         .or_else(|| row_i64(row, "created_at"))
@@ -422,14 +412,13 @@ fn row_to_sandbox(row: &HashMap<String, Value>) -> Result<SandboxRecord, StoreEr
         core_port,
         core_url,
         core_token,
-        session_id,
         parent_thread_id,
         environment_id,
         secrets,
         allow_mac,
         gpu_attached,
         desired_state,
-        actual_state,
+        lifecycle,
         generation,
         created_at_ms,
         updated_at_ms,
@@ -452,8 +441,11 @@ fn row_to_loop(row: &HashMap<String, Value>) -> Result<LoopRecord, StoreError> {
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    let interval_secs = row_u64(row, "interval_secs");
-    let paused = row_bool(row, "paused").unwrap_or(false);
+    let mode = row
+        .get("mode")
+        .map(LoopMode::from_sats_json)
+        .transpose()?
+        .unwrap_or(LoopMode::ManualOnly);
     let created_at_ms = row_i64(row, "created_at_ms")
         .or_else(|| row_i64(row, "created_at"))
         .unwrap_or_else(now_ms);
@@ -468,8 +460,7 @@ fn row_to_loop(row: &HashMap<String, Value>) -> Result<LoopRecord, StoreError> {
         name,
         schedule,
         payload,
-        interval_secs,
-        paused,
+        mode,
         created_at_ms,
         updated_at_ms,
         last_run_at_ms,
@@ -504,15 +495,19 @@ fn row_to_outbox(row: &HashMap<String, Value>) -> Result<LoopOutboxItem, StoreEr
         .ok_or_else(|| StoreError::Decode("loop_run_outbox row missing id".to_owned()))?;
     let loop_id = row_str(row, "loop_id")
         .ok_or_else(|| StoreError::Decode("loop_run_outbox row missing loop_id".to_owned()))?;
+    let fired_at_ms = row_i64(row, "fired_at_ms").unwrap_or(0);
     let payload_json = row_str(row, "payload_json").unwrap_or_else(|| "{}".to_owned());
-    let status = row_str(row, "status").unwrap_or_else(|| "pending".to_owned());
-    let result_json = row_str(row, "result_json");
+    let state = row
+        .get("state")
+        .map(LoopRunState::from_sats_json)
+        .transpose()?
+        .ok_or_else(|| StoreError::Decode("loop_run_outbox row missing state".to_owned()))?;
     Ok(LoopOutboxItem {
         id,
         loop_id,
+        fired_at_ms,
         payload_json,
-        status,
-        result_json,
+        state,
     })
 }
 
@@ -750,17 +745,16 @@ impl StateStore for SpacetimeStore {
                 record.thread_id,
                 record.sandbox_name,
                 record.store_id,
-                record.core_port,
+                record.core_port.get(),
                 record.core_url,
                 record.core_token,
-                sats_opt(record.session_id.clone()),
                 sats_opt(record.parent_thread_id.clone()),
                 sats_opt(record.environment_id.clone()),
                 sats_opt(secrets_json),
                 record.allow_mac,
                 record.gpu_attached,
-                record.desired_state,
-                record.actual_state,
+                record.desired_state.to_sats_json(),
+                record.lifecycle.to_sats_json(),
                 record.generation,
             ]);
             self.call_reducer("upsert_sandbox", args).await?;
@@ -771,16 +765,16 @@ impl StateStore for SpacetimeStore {
     fn update_sandbox_state(
         &self,
         thread_id: &str,
-        desired_state: &str,
-        actual_state: &str,
-        session_id: Option<&str>,
+        desired_state: DesiredSandboxState,
+        lifecycle: SandboxLifecycle,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         let thread_id = thread_id.to_owned();
-        let desired_state = desired_state.to_owned();
-        let actual_state = actual_state.to_owned();
-        let session_id = session_id.map(ToOwned::to_owned);
         Box::pin(async move {
-            let args = json!([thread_id, desired_state, actual_state, sats_opt(session_id)]);
+            let args = json!([
+                thread_id,
+                desired_state.to_sats_json(),
+                lifecycle.to_sats_json()
+            ]);
             self.call_reducer("update_sandbox_state", args).await?;
             Ok(())
         })
@@ -844,18 +838,23 @@ impl StateStore for SpacetimeStore {
         from_thread_id: &str,
         to_thread_id: &str,
         request_id: &str,
-        action: &str,
+        action: RelayAction,
         payload_json: &str,
     ) -> BoxFuture<'_, Result<Option<u64>, StoreError>> {
         let from_thread_id = from_thread_id.to_owned();
         let to_thread_id = to_thread_id.to_owned();
         let request_id = request_id.to_owned();
-        let action = action.to_owned();
         let payload_json = payload_json.to_owned();
         Box::pin(async move {
             self.call_reducer(
                 "enqueue_relay",
-                json!([from_thread_id, to_thread_id, request_id, action, payload_json]),
+                json!([
+                    from_thread_id,
+                    to_thread_id,
+                    request_id,
+                    action.to_sats_json(),
+                    payload_json
+                ]),
             )
             .await?;
             let query = format!(
@@ -870,13 +869,10 @@ impl StateStore for SpacetimeStore {
     fn ack_relay(
         &self,
         id: u64,
-        status: &str,
-        error: Option<&str>,
+        delivery: RelayDeliveryState,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let status = status.to_owned();
-        let error = error.map(ToOwned::to_owned);
         Box::pin(async move {
-            self.call_reducer("ack_relay", json!([id, status, sats_opt(error)]))
+            self.call_reducer("ack_relay", json!([id, delivery.to_sats_json()]))
                 .await?;
             Ok(())
         })
@@ -907,6 +903,7 @@ impl StateStore for SpacetimeStore {
 
     fn upsert_loop(&self, record: LoopRecord) -> BoxFuture<'_, Result<LoopRecord, StoreError>> {
         Box::pin(async move {
+            record.mode.validate()?;
             let schedule_json = serde_json::to_string(&record.schedule)?;
             let payload_json = serde_json::to_string(&record.payload)?;
             let args = json!([
@@ -915,8 +912,7 @@ impl StateStore for SpacetimeStore {
                 record.name,
                 schedule_json,
                 payload_json,
-                sats_opt(record.interval_secs),
-                record.paused,
+                record.mode.to_sats_json(),
             ]);
             self.call_reducer("upsert_loop", args).await?;
             Ok(record)
@@ -936,12 +932,13 @@ impl StateStore for SpacetimeStore {
 
     fn list_pending_loop_runs(&self) -> BoxFuture<'_, Result<Vec<LoopOutboxItem>, StoreError>> {
         Box::pin(async move {
-            let rows = self
-                .sql("SELECT * FROM loop_run_outbox WHERE status = 'pending'")
-                .await?;
-            let mut out = Vec::with_capacity(rows.len());
+            let rows = self.sql("SELECT * FROM loop_run_outbox").await?;
+            let mut out = Vec::new();
             for row in &rows {
-                out.push(row_to_outbox(row)?);
+                let item = row_to_outbox(row)?;
+                if item.state.is_pending() {
+                    out.push(item);
+                }
             }
             Ok(out)
         })
@@ -950,13 +947,10 @@ impl StateStore for SpacetimeStore {
     fn ack_loop_run(
         &self,
         id: u64,
-        status: &str,
-        result_json: Option<&str>,
+        next_state: LoopRunState,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let status = status.to_owned();
-        let result_json = result_json.map(ToOwned::to_owned);
         Box::pin(async move {
-            self.call_reducer("ack_loop_run", json!([id, status, sats_opt(result_json)]))
+            self.call_reducer("ack_loop_run", json!([id, next_state.to_sats_json()]))
                 .await?;
             Ok(())
         })
@@ -1027,11 +1021,16 @@ impl StateStore for SpacetimeStore {
                 let Some(id) = row_str(&row, "id") else {
                     continue;
                 };
+                let status = row
+                    .get("status")
+                    .map(ThreadLifecycleState::from_sats_json)
+                    .transpose()?
+                    .unwrap_or(ThreadLifecycleState::Idle);
                 out.push(ThreadRowRecord {
                     id,
                     project_id: row_str(&row, "project_id").unwrap_or_default(),
                     title: row_str(&row, "title"),
-                    status: row_str(&row, "status").unwrap_or_else(|| "idle".to_owned()),
+                    status,
                     parent_thread_id: row_str(&row, "parent_thread_id"),
                     sandbox_thread_id: row_str(&row, "sandbox_thread_id"),
                     created_at_ms: row_i64(&row, "created_at_ms").unwrap_or(0),
@@ -1050,7 +1049,7 @@ impl StateStore for SpacetimeStore {
                     record.id,
                     record.project_id,
                     sats_opt(record.title),
-                    record.status,
+                    record.status.to_sats_json(),
                     sats_opt(record.parent_thread_id),
                     sats_opt(record.sandbox_thread_id)
                 ]),
@@ -1148,9 +1147,9 @@ impl MemoryStore {
         data.outbox.push(LoopOutboxItem {
             id,
             loop_id: loop_id.into(),
+            fired_at_ms: now_ms(),
             payload_json: payload_json.into(),
-            status: "pending".to_owned(),
-            result_json: None,
+            state: LoopRunState::Pending,
         });
         id
     }
@@ -1276,32 +1275,46 @@ impl StateStore for MemoryStore {
 
     fn upsert_sandbox(
         &self,
-        record: SandboxRecord,
+        mut record: SandboxRecord,
     ) -> BoxFuture<'_, Result<SandboxRecord, StoreError>> {
-        self.inner
-            .write()
-            .unwrap()
-            .sandboxes
-            .insert(record.thread_id.clone(), record.clone());
-        Box::pin(async move { Ok(record) })
+        let res = {
+            let mut data = self.inner.write().unwrap();
+            if let Some(existing) = data.sandboxes.get(&record.thread_id) {
+                match existing.lifecycle.clone().transition(record.lifecycle.clone()) {
+                    Ok(valid) => record.lifecycle = valid,
+                    Err(err) => return Box::pin(async move { Err(StoreError::InvalidState(err)) }),
+                }
+            }
+            data.sandboxes.insert(record.thread_id.clone(), record.clone());
+            Ok(record)
+        };
+        Box::pin(async move { res })
     }
 
     fn update_sandbox_state(
         &self,
         thread_id: &str,
-        desired_state: &str,
-        actual_state: &str,
-        session_id: Option<&str>,
+        desired_state: DesiredSandboxState,
+        lifecycle: SandboxLifecycle,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        if let Some(rec) = self.inner.write().unwrap().sandboxes.get_mut(thread_id) {
-            rec.desired_state = desired_state.to_owned();
-            rec.actual_state = actual_state.to_owned();
-            if let Some(s) = session_id {
-                rec.session_id = Some(s.to_owned());
+        let res = {
+            let mut data = self.inner.write().unwrap();
+            let Some(rec) = data.sandboxes.get_mut(thread_id) else {
+                return Box::pin(async move {
+                    Err(StoreError::Decode("sandbox_not_found".to_owned()))
+                });
+            };
+            match rec.lifecycle.clone().transition(lifecycle) {
+                Ok(valid) => {
+                    rec.desired_state = desired_state;
+                    rec.lifecycle = valid;
+                    rec.updated_at_ms = now_ms();
+                    Ok(())
+                }
+                Err(err) => Err(StoreError::InvalidState(err)),
             }
-            rec.updated_at_ms = now_ms();
-        }
-        Box::pin(async move { Ok(()) })
+        };
+        Box::pin(async move { res })
     }
 
     fn delete_sandbox(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, StoreError>> {
@@ -1351,7 +1364,7 @@ impl StateStore for MemoryStore {
         from_thread_id: &str,
         to_thread_id: &str,
         request_id: &str,
-        action: &str,
+        action: RelayAction,
         payload_json: &str,
     ) -> BoxFuture<'_, Result<Option<u64>, StoreError>> {
         let mut data = self.inner.write().unwrap();
@@ -1362,10 +1375,9 @@ impl StateStore for MemoryStore {
             from_thread_id: from_thread_id.to_owned(),
             to_thread_id: to_thread_id.to_owned(),
             request_id: request_id.to_owned(),
-            action: action.to_owned(),
+            action,
             payload_json: payload_json.to_owned(),
-            status: "pending".to_owned(),
-            error: None,
+            delivery: RelayDeliveryState::Pending,
         });
         Box::pin(async move { Ok(Some(id)) })
     }
@@ -1373,15 +1385,24 @@ impl StateStore for MemoryStore {
     fn ack_relay(
         &self,
         id: u64,
-        status: &str,
-        error: Option<&str>,
+        delivery: RelayDeliveryState,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let mut data = self.inner.write().unwrap();
-        if let Some(item) = data.relays.iter_mut().find(|r| r.id == id) {
-            item.status = status.to_owned();
-            item.error = error.map(ToOwned::to_owned);
-        }
-        Box::pin(async move { Ok(()) })
+        let res = {
+            let mut data = self.inner.write().unwrap();
+            let Some(item) = data.relays.iter_mut().find(|r| r.id == id) else {
+                return Box::pin(async move {
+                    Err(StoreError::Decode("relay_not_found".to_owned()))
+                });
+            };
+            match item.delivery.clone().transition(delivery) {
+                Ok(next) => {
+                    item.delivery = next;
+                    Ok(())
+                }
+                Err(err) => Err(StoreError::InvalidState(err)),
+            }
+        };
+        Box::pin(async move { res })
     }
 
     fn list_loops(&self) -> BoxFuture<'_, Result<Vec<LoopRecord>, StoreError>> {
@@ -1395,6 +1416,9 @@ impl StateStore for MemoryStore {
     }
 
     fn upsert_loop(&self, record: LoopRecord) -> BoxFuture<'_, Result<LoopRecord, StoreError>> {
+        if let Err(err) = record.mode.validate() {
+            return Box::pin(async move { Err(StoreError::InvalidState(err)) });
+        }
         self.inner
             .write()
             .unwrap()
@@ -1415,7 +1439,7 @@ impl StateStore for MemoryStore {
             .unwrap()
             .outbox
             .iter()
-            .filter(|i| i.status == "pending")
+            .filter(|i| i.state.is_pending())
             .cloned()
             .collect();
         Box::pin(async move { Ok(val) })
@@ -1424,15 +1448,24 @@ impl StateStore for MemoryStore {
     fn ack_loop_run(
         &self,
         id: u64,
-        status: &str,
-        result_json: Option<&str>,
+        next_state: LoopRunState,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
-        let mut data = self.inner.write().unwrap();
-        if let Some(item) = data.outbox.iter_mut().find(|i| i.id == id) {
-            item.status = status.to_owned();
-            item.result_json = result_json.map(ToOwned::to_owned);
-        }
-        Box::pin(async move { Ok(()) })
+        let res = {
+            let mut data = self.inner.write().unwrap();
+            let Some(item) = data.outbox.iter_mut().find(|i| i.id == id) else {
+                return Box::pin(async move {
+                    Err(StoreError::Decode("loop_run_not_found".to_owned()))
+                });
+            };
+            match item.state.clone().transition(next_state) {
+                Ok(valid) => {
+                    item.state = valid;
+                    Ok(())
+                }
+                Err(err) => Err(StoreError::InvalidState(err)),
+            }
+        };
+        Box::pin(async move { res })
     }
 
     fn append_diagnostic(
@@ -1480,21 +1513,27 @@ impl StateStore for MemoryStore {
 
     fn upsert_thread_row(&self, record: ThreadRowRecord) -> BoxFuture<'_, Result<(), StoreError>> {
         let now = now_ms();
-        let mut data = self.inner.write().unwrap();
-        let created_at_ms = data
-            .threads
-            .get(&record.id)
-            .map(|t| t.created_at_ms)
-            .unwrap_or(now);
-        data.threads.insert(
-            record.id.clone(),
-            ThreadRowRecord {
-                created_at_ms,
-                updated_at_ms: now,
-                ..record
-            },
-        );
-        Box::pin(async move { Ok(()) })
+        let res = {
+            let mut data = self.inner.write().unwrap();
+            let created_at_ms = if let Some(existing) = data.threads.get(&record.id) {
+                if let Err(err) = existing.status.transition(record.status) {
+                    return Box::pin(async move { Err(StoreError::InvalidState(err)) });
+                }
+                existing.created_at_ms
+            } else {
+                now
+            };
+            data.threads.insert(
+                record.id.clone(),
+                ThreadRowRecord {
+                    created_at_ms,
+                    updated_at_ms: now,
+                    ..record
+                },
+            );
+            Ok(())
+        };
+        Box::pin(async move { res })
     }
 
     fn list_thread_events(

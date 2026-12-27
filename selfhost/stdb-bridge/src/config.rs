@@ -43,6 +43,24 @@ struct PersistedIdentity {
     desktop_token: String,
 }
 
+/// Explicit bootstrap authentication policy for `/api/desktop/handoff`.
+///
+/// Unrepresentable invalid state: `RequireToken` can never hold an empty/blank token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapAuthPolicy {
+    OpenLocalOnly,
+    RequireToken(String),
+}
+
+impl BootstrapAuthPolicy {
+    pub fn from_env(raw: Option<String>) -> Self {
+        match raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            Some(token) => Self::RequireToken(token),
+            None => Self::OpenLocalOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
     pub listen_host: String,
@@ -53,7 +71,7 @@ pub struct BridgeConfig {
     pub account_id: String,
     pub account_email: String,
     pub desktop_token: String,
-    pub bootstrap_token: Option<String>,
+    pub bootstrap_auth: BootstrapAuthPolicy,
     pub sandbox_template: String,
     pub sandbox_profiles: Vec<String>,
     pub sandbox_memory_limit: String,
@@ -109,7 +127,8 @@ impl BridgeConfig {
 
         let desktop_token =
             non_empty("CLOUDROOM_CONTROL_PLANE_DESKTOP_TOKEN").unwrap_or(identity.desktop_token);
-        let bootstrap_token = non_empty("CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN");
+        let bootstrap_auth =
+            BootstrapAuthPolicy::from_env(non_empty("CLOUDROOM_SELFHOST_BOOTSTRAP_TOKEN"));
         let sandbox_template = non_empty("CLOUDROOM_SANDBOX_TEMPLATE")
             .unwrap_or_else(|| DEFAULT_SANDBOX_TEMPLATE.to_owned());
         let sandbox_profiles = parse_list(
@@ -141,7 +160,7 @@ impl BridgeConfig {
             account_id: identity.account_id,
             account_email: identity.account_email,
             desktop_token,
-            bootstrap_token,
+            bootstrap_auth,
             sandbox_template,
             sandbox_profiles,
             sandbox_memory_limit,

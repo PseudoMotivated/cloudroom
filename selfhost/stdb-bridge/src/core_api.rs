@@ -1,11 +1,14 @@
 use crate::AppState;
-use crate::auth::authenticate_core;
+use crate::auth::{VerifiedCoreSandbox, authenticate_core};
 use crate::stdb_client::{HistoryChunk, LoopRecord, SandboxRecord, StoreError, now_ms};
 use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use cloudroom_lxc_driver::SandboxState;
+use cloudroom_selfhost_protocol::{
+    DesiredSandboxState, LoopMode, RelayAction, RelayDeliveryState, SandboxLifecycle,
+};
 use flate2::read::GzDecoder;
 use http::{HeaderMap, Method, StatusCode};
 use serde_json::{Map, Value, json};
@@ -36,16 +39,15 @@ const UNSUPPORTED_SAAS_OPS: &[&str] = &[
     "launch",
 ];
 
-const FORWARDED_RELAY_ACTIONS: &[&str] = &[
-    "tell",
-    "report",
-    "stop",
-    "compact",
-    "queue_list",
-    "queue_delete",
-    "queue_clear",
-    "archive",
-];
+/// Explicit resolution of a cross-sandbox relay target.
+enum RelayTarget {
+    Sandbox {
+        record: SandboxRecord,
+        is_parent: bool,
+    },
+    MissingParent,
+    MissingTarget,
+}
 
 fn json_response(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
@@ -228,68 +230,90 @@ fn decode_records(chunks: Vec<HistoryChunk>, after: u64, limit: usize) -> Result
     Ok((matched, more))
 }
 
-async fn handle_relay(
+async fn resolve_relay_target(
     state: &AppState,
     sender: &SandboxRecord,
-    payload: &Value,
-) -> (StatusCode, Value) {
-    let Some(obj) = payload.as_object() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "Invalid relay payload." }),
-        );
-    };
-    let action = obj.get("action").and_then(Value::as_str).unwrap_or("");
-    let request_id = obj.get("request_id").and_then(Value::as_str).unwrap_or("");
-    if action.is_empty() || request_id.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "Missing action or request_id." }),
-        );
-    }
-
-    let is_report = action == "report";
+    action: RelayAction,
+    obj: &Map<String, Value>,
+) -> Result<RelayTarget, StoreError> {
+    let is_report = action == RelayAction::Report;
     let explicit_thread = obj.get("thread").and_then(Value::as_str);
-    let is_parent = is_report
+    let points_to_parent = is_report
         || obj.get("parent").and_then(Value::as_bool) == Some(true)
-        || explicit_thread == Some("parent")
+        || explicit_thread == Some("parent");
+    let is_parent = points_to_parent
         || (sender.parent_thread_id.is_some()
             && sender.parent_thread_id.as_deref() == explicit_thread);
 
-    let target_thread_id = if is_report
-        || obj.get("parent").and_then(Value::as_bool) == Some(true)
-        || explicit_thread == Some("parent")
-    {
+    let target_thread_id = if points_to_parent {
         sender.parent_thread_id.as_deref()
     } else {
         explicit_thread
     };
 
     let Some(target_thread_id) = target_thread_id else {
+        return Ok(if is_parent {
+            RelayTarget::MissingParent
+        } else {
+            RelayTarget::MissingTarget
+        });
+    };
+
+    match state.store.get_sandbox(target_thread_id).await? {
+        Some(record) => Ok(RelayTarget::Sandbox { record, is_parent }),
+        None => Ok(if is_parent {
+            RelayTarget::MissingParent
+        } else {
+            RelayTarget::MissingTarget
+        }),
+    }
+}
+
+async fn handle_relay(
+    state: &AppState,
+    verified: &VerifiedCoreSandbox,
+    payload: &Value,
+) -> (StatusCode, Value) {
+    let sender = verified.record();
+    let Some(obj) = payload.as_object() else {
         return (
-            StatusCode::GONE,
-            json!({
-                "error": if is_parent && action == "tell" {
-                    PARENT_ON_COMPUTER
-                } else {
-                    "Not delivered: target thread has no sandbox."
-                }
-            }),
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Invalid relay payload." }),
+        );
+    };
+    let raw_action = obj.get("action").and_then(Value::as_str).unwrap_or("");
+    let request_id = obj.get("request_id").and_then(Value::as_str).unwrap_or("");
+    if raw_action.is_empty() || request_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Missing action or request_id." }),
+        );
+    }
+    let Ok(action) = RelayAction::parse(raw_action) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Unknown relay action." }),
         );
     };
 
-    let target = match state.store.get_sandbox(target_thread_id).await {
-        Ok(Some(t)) => t,
-        Ok(None) => {
+    let (target, is_parent) = match resolve_relay_target(state, sender, action, obj).await {
+        Ok(RelayTarget::Sandbox { record, is_parent }) => (record, is_parent),
+        Ok(RelayTarget::MissingParent) => {
             return (
                 StatusCode::GONE,
                 json!({
-                    "error": if is_parent && action == "tell" {
+                    "error": if action == RelayAction::Tell {
                         PARENT_ON_COMPUTER
                     } else {
                         "Not delivered: target thread has no sandbox."
                     }
                 }),
+            );
+        }
+        Ok(RelayTarget::MissingTarget) => {
+            return (
+                StatusCode::GONE,
+                json!({ "error": "Not delivered: target thread has no sandbox." }),
             );
         }
         Err(err) => {
@@ -301,7 +325,7 @@ async fn handle_relay(
     };
 
     // `thread pin` records the pin without waking the target sandbox.
-    if action == "pin" {
+    if !action.is_forwarded() {
         let diag = json!({
             "pinned": true,
             "request_id": request_id,
@@ -318,14 +342,7 @@ async fn handle_relay(
         );
     }
 
-    if !FORWARDED_RELAY_ACTIONS.contains(&action) {
-        return (
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "Unknown relay action." }),
-        );
-    }
-
-    let Some(target_session_id) = target.session_id.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(target_session_id) = target.session_id().filter(|s| !s.is_empty()) else {
         return (StatusCode::CONFLICT, json!({ "error": NO_SESSION }));
     };
 
@@ -338,7 +355,7 @@ async fn handle_relay(
         return (
             StatusCode::GONE,
             json!({
-                "error": if is_parent && action == "tell" {
+                "error": if is_parent && action == RelayAction::Tell {
                     PARENT_ON_COMPUTER
                 } else {
                     "Not delivered: target sandbox is missing."
@@ -357,15 +374,20 @@ async fn handle_relay(
         }
         let _ = state
             .store
-            .update_sandbox_state(&target.thread_id, "running", "running", Some(target_session_id))
+            .update_sandbox_state(
+                &target.thread_id,
+                DesiredSandboxState::Running,
+                SandboxLifecycle::Running(Some(target_session_id.to_owned())),
+            )
             .await;
         woke = true;
     }
 
+    let is_report = action == RelayAction::Report;
     // Strict body matching `Relayed` (#[serde(deny_unknown_fields)]) in core/src/session/relay.rs.
     let mut relayed = Map::new();
     relayed.insert("request_id".to_owned(), json!(request_id));
-    relayed.insert("action".to_owned(), json!(action));
+    relayed.insert("action".to_owned(), json!(action.as_str()));
     if let Some(text) = obj.get("text").and_then(Value::as_str) {
         relayed.insert("text".to_owned(), json!(text));
     }
@@ -410,7 +432,7 @@ async fn handle_relay(
             .timeout(state.relay_timeout)
             .bearer_auth(&target.core_token)
             .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if action == "tell" && is_valid_thread_id(&sender.thread_id) {
+        if action == RelayAction::Tell && is_valid_thread_id(&sender.thread_id) {
             req = req.header("x-cloudroom-sender", &sender.thread_id);
         }
         if is_report && obj.get("background").and_then(Value::as_bool) == Some(true) {
@@ -432,7 +454,10 @@ async fn handle_relay(
                     (StatusCode::BAD_GATEWAY, "Could not reach target sandbox.")
                 };
                 if let Some(id) = relay_id {
-                    let _ = state.store.ack_relay(id, "failed", Some(message)).await;
+                    let _ = state
+                        .store
+                        .ack_relay(id, RelayDeliveryState::Failed(message.to_owned()))
+                        .await;
                 }
                 return (http_status, json!({ "error": message }));
             }
@@ -452,15 +477,18 @@ async fn handle_relay(
     });
 
     if let Some(id) = relay_id {
-        let err_msg = if ok {
-            None
+        let delivery = if ok {
+            RelayDeliveryState::Delivered
         } else {
-            parsed.get("error").and_then(Value::as_str)
+            let reason = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Target sandbox rejected relay.")
+                .to_owned();
+            RelayDeliveryState::Failed(reason)
         };
-        let _ = state
-            .store
-            .ack_relay(id, if ok { "delivered" } else { "failed" }, err_msg)
-            .await;
+        let _ = state.store.ack_relay(id, delivery).await;
     }
 
     (status_code, parsed)
@@ -468,9 +496,10 @@ async fn handle_relay(
 
 async fn handle_automation(
     state: &AppState,
-    sandbox: &SandboxRecord,
+    verified: &VerifiedCoreSandbox,
     payload: &Value,
 ) -> (StatusCode, Value) {
+    let sandbox = verified.record();
     let Some(obj) = payload.as_object() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -500,7 +529,7 @@ async fn handle_automation(
                             "id": l.id,
                             "project_id": l.project_id,
                             "name": l.name,
-                            "enabled": !l.paused,
+                            "enabled": !l.mode.is_paused(),
                             "kind": kind,
                             "schedule": l.schedule,
                             "agent": l.payload.get("agent").cloned().unwrap_or(Value::Null),
@@ -571,8 +600,10 @@ async fn handle_automation(
                     .to_owned(),
                 schedule,
                 payload: loop_payload,
-                interval_secs: obj.get("interval_secs").and_then(Value::as_u64),
-                paused: false,
+                mode: LoopMode::from_parts(
+                    false,
+                    obj.get("interval_secs").and_then(Value::as_u64).unwrap_or(0),
+                ),
                 created_at_ms: now,
                 updated_at_ms: now,
                 last_run_at_ms: None,
@@ -651,7 +682,7 @@ async fn handle_automation(
                 }
                 "pause" => {
                     let mut next = existing;
-                    next.paused = true;
+                    next.mode = LoopMode::from_parts(true, next.mode.interval_secs());
                     next.updated_at_ms = now;
                     match state.store.upsert_loop(next).await {
                         Ok(_) => (StatusCode::OK, json!({ "id": id, "ok": true })),
@@ -663,7 +694,7 @@ async fn handle_automation(
                 }
                 "resume" => {
                     let mut next = existing;
-                    next.paused = false;
+                    next.mode = LoopMode::from_parts(false, next.mode.interval_secs());
                     next.updated_at_ms = now;
                     match state.store.upsert_loop(next).await {
                         Ok(_) => (StatusCode::OK, json!({ "id": id, "ok": true })),
@@ -675,7 +706,7 @@ async fn handle_automation(
                 }
                 "run" => {
                     let mut next = existing;
-                    next.paused = false;
+                    next.mode = LoopMode::from_parts(false, next.mode.interval_secs());
                     next.last_run_at_ms = Some(now);
                     next.updated_at_ms = now;
                     match state.store.upsert_loop(next).await {
@@ -738,7 +769,7 @@ pub async fn handle_core_op(
     Query(query): Query<BTreeMap<String, String>>,
     body: Body,
 ) -> Response {
-    let sandbox = match authenticate_core(&headers, state.store.as_ref()).await {
+    let verified = match authenticate_core(&headers, state.store.as_ref()).await {
         Ok(Some(sbx)) => sbx,
         Ok(None) => {
             return json_response(
@@ -753,6 +784,7 @@ pub async fn handle_core_op(
             );
         }
     };
+    let sandbox = verified.record();
 
     if method == Method::GET && op == "records" {
         let session = query.get("session").map(String::as_str).unwrap_or("");
@@ -990,7 +1022,7 @@ pub async fn handle_core_op(
                     json!({ "error": "Invalid thread payload." }),
                 );
             };
-            let current_session = sandbox.session_id.as_deref();
+            let current_session = sandbox.session_id();
             let next_session = obj
                 .get("continue")
                 .and_then(Value::as_object)
@@ -1014,9 +1046,8 @@ pub async fn handle_core_op(
                     .store
                     .update_sandbox_state(
                         &sandbox.thread_id,
-                        &sandbox.desired_state,
-                        &sandbox.actual_state,
-                        Some(next),
+                        sandbox.desired_state,
+                        SandboxLifecycle::Running(Some(next.clone())),
                     )
                     .await
             {
@@ -1038,11 +1069,11 @@ pub async fn handle_core_op(
             json_response(StatusCode::OK, json!({ "applied": true }))
         }
         "relay" => {
-            let (status, body) = handle_relay(&state, &sandbox, &payload).await;
+            let (status, body) = handle_relay(&state, &verified, &payload).await;
             json_response(status, body)
         }
         "automation" => {
-            let (status, body) = handle_automation(&state, &sandbox, &payload).await;
+            let (status, body) = handle_automation(&state, &verified, &payload).await;
             json_response(status, body)
         }
         "push" => json_response(

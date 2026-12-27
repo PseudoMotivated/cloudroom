@@ -1,3 +1,7 @@
+use cloudroom_selfhost_protocol::{
+    DesiredSandboxState, LoopMode, LoopRunState, RelayAction, RelayDeliveryState, SandboxLifecycle,
+    ThreadLifecycleState,
+};
 use spacetimedb::ScheduleAt;
 
 #[allow(unused_imports)]
@@ -30,6 +34,8 @@ pub struct LoginEntry {
     pub updated_at_ms: i64,
 }
 
+/// Canonical LXC sandbox state. Invalid states such as a `Missing` or `Provisioning`
+/// container carrying an active `session_id` are unrepresentable by construction.
 #[spacetimedb::table(accessor = sandbox, public)]
 #[derive(Debug, Clone)]
 pub struct Sandbox {
@@ -42,16 +48,13 @@ pub struct Sandbox {
     pub core_port: u16,
     pub core_url: String,
     pub core_token: String,
-    pub session_id: Option<String>,
     pub parent_thread_id: Option<String>,
     pub environment_id: Option<String>,
     pub secrets_json: Option<String>,
     pub allow_mac: bool,
     pub gpu_attached: bool,
-    /// `"running" | "stopped"`
-    pub desired_state: String,
-    /// `"running" | "stopped" | "missing"`
-    pub actual_state: String,
+    pub desired_state: DesiredSandboxState,
+    pub lifecycle: SandboxLifecycle,
     pub generation: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -73,6 +76,8 @@ pub struct HistoryChunk {
     pub created_at_ms: i64,
 }
 
+/// Cross-sandbox relay delivery record. `Pending`/`Delivered` cannot hold error strings;
+/// `Failed`/`TargetGone` must hold a reason; terminal states cannot transition again.
 #[spacetimedb::table(accessor = relay_message, public)]
 #[derive(Debug, Clone)]
 pub struct RelayMessage {
@@ -83,14 +88,13 @@ pub struct RelayMessage {
     #[index(btree)]
     pub to_thread_id: String,
     pub request_id: String,
-    pub action: String,
+    pub action: RelayAction,
     pub payload_json: String,
-    /// `"pending" | "delivered" | "failed" | "gone"`
-    pub status: String,
-    pub error: Option<String>,
+    pub delivery: RelayDeliveryState,
     pub created_at_ms: i64,
 }
 
+/// Automation loop configuration. `LoopMode` prevents `Active` with `interval_secs == 0`.
 #[spacetimedb::table(accessor = automation_loop, public)]
 #[derive(Debug, Clone)]
 pub struct AutomationLoop {
@@ -101,8 +105,7 @@ pub struct AutomationLoop {
     pub name: String,
     pub schedule_json: String,
     pub payload_json: String,
-    pub interval_secs: u64,
-    pub paused: bool,
+    pub mode: LoopMode,
     pub last_run_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -119,6 +122,8 @@ pub struct LoopSchedule {
     pub loop_id: String,
 }
 
+/// Outbox row for each scheduled loop firing. `LoopRunState` enforces the exact transition
+/// graph `Pending -> Dispatched | Skipped | Failed`, `Dispatched -> Done | Failed`.
 #[spacetimedb::table(accessor = loop_run_outbox, public)]
 #[derive(Debug, Clone)]
 pub struct LoopRunOutbox {
@@ -128,9 +133,7 @@ pub struct LoopRunOutbox {
     #[index(btree)]
     pub loop_id: String,
     pub fired_at_ms: i64,
-    /// `"pending" | "dispatched" | "done" | "failed"`
-    pub status: String,
-    pub result_json: Option<String>,
+    pub state: LoopRunState,
 }
 
 #[spacetimedb::table(accessor = diagnostic_log, public)]
@@ -146,7 +149,7 @@ pub struct DiagnosticLog {
     pub created_at_ms: i64,
 }
 
-// Phase-2-ready tables (declared now so Phase 2 requires no migration).
+// Phase-2-ready tables (synced live by selfhost/stdb-plugin).
 
 #[spacetimedb::table(accessor = project, public)]
 #[derive(Debug, Clone)]
@@ -168,7 +171,7 @@ pub struct ThreadRow {
     #[index(btree)]
     pub project_id: String,
     pub title: Option<String>,
-    pub status: String,
+    pub status: ThreadLifecycleState,
     pub parent_thread_id: Option<String>,
     pub sandbox_thread_id: Option<String>,
     pub created_at_ms: i64,

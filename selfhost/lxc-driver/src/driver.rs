@@ -6,10 +6,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 
-use crate::client::{LxcClient, LxcRequestOptions, encode_uri_component};
+use crate::client::{LxcClient, LxcRequestOptions, RequestBody, encode_uri_component};
 use crate::error::LxcError;
 use crate::types::{
-    BoxFuture, CreateSandboxOptions, ExecOptions, ExecResult, HostHealth, LxcBackendKind,
+    BoxFuture, CreateSandboxOptions, ExecOptions, ExecOutcome, HostHealth, LxcBackendKind,
     SandboxDriver, SandboxState, SandboxSummary,
 };
 
@@ -678,7 +678,7 @@ impl SandboxDriver for LxcSandboxDriver {
                     Method::POST,
                     "/1.0/instances",
                     LxcRequestOptions {
-                        json_body: Some(Value::Object(body)),
+                        body: RequestBody::Json(Value::Object(body)),
                         ..Default::default()
                     },
                     None,
@@ -724,7 +724,7 @@ impl SandboxDriver for LxcSandboxDriver {
                     Method::PUT,
                     &path,
                     LxcRequestOptions {
-                        json_body: Some(json!({
+                        body: RequestBody::Json(json!({
                             "action": "start",
                             "timeout": START_TIMEOUT_SECONDS,
                         })),
@@ -748,7 +748,7 @@ impl SandboxDriver for LxcSandboxDriver {
                     Method::PUT,
                     &path,
                     LxcRequestOptions {
-                        json_body: Some(json!({
+                        body: RequestBody::Json(json!({
                             "action": "stop",
                             "timeout": STOP_TIMEOUT_SECONDS,
                             "force": force,
@@ -800,7 +800,7 @@ impl SandboxDriver for LxcSandboxDriver {
         name: &str,
         command: Vec<String>,
         options: ExecOptions,
-    ) -> BoxFuture<'_, Result<ExecResult, LxcError>> {
+    ) -> BoxFuture<'_, Result<ExecOutcome, LxcError>> {
         let name = name.to_owned();
         Box::pin(async move {
             validate_sandbox_name(&name)?;
@@ -832,7 +832,7 @@ impl SandboxDriver for LxcSandboxDriver {
                     Method::POST,
                     &path,
                     LxcRequestOptions {
-                        json_body: Some(Value::Object(body)),
+                        body: RequestBody::Json(Value::Object(body)),
                         ..Default::default()
                     },
                     Some(timeout),
@@ -841,12 +841,7 @@ impl SandboxDriver for LxcSandboxDriver {
             {
                 Ok(op) => op,
                 Err(err) if err.is_timeout() => {
-                    return Ok(ExecResult {
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        timed_out: true,
-                    });
+                    return Ok(ExecOutcome::TimedOut);
                 }
                 Err(err) => return Err(err),
             };
@@ -891,11 +886,10 @@ impl SandboxDriver for LxcSandboxDriver {
             }
 
             let (stdout, stderr) = read_result?;
-            Ok(ExecResult {
+            Ok(ExecOutcome::Exited {
                 exit_code,
                 stdout,
                 stderr,
-                timed_out: false,
             })
         })
     }
@@ -929,7 +923,7 @@ impl SandboxDriver for LxcSandboxDriver {
                     Method::POST,
                     &path,
                     LxcRequestOptions {
-                        raw_body: Some(content),
+                        body: RequestBody::Raw(content),
                         headers,
                         ..Default::default()
                     },

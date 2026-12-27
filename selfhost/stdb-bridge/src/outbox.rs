@@ -2,6 +2,9 @@ use crate::AppState;
 use crate::core_api::percent_encode_segment;
 use crate::stdb_client::LoopOutboxItem;
 use cloudroom_lxc_driver::SandboxState;
+use cloudroom_selfhost_protocol::{
+    DesiredSandboxState, DispatchedLoopRun, LoopMode, LoopRunState, SandboxLifecycle,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,8 +60,10 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
     let loop_rec = match state.store.get_loop(&item.loop_id).await {
         Ok(Some(rec)) => rec,
         Ok(None) => {
-            let res = json!({ "reason": "loop_missing" }).to_string();
-            let _ = state.store.ack_loop_run(item.id, "skipped", Some(&res)).await;
+            let _ = state
+                .store
+                .ack_loop_run(item.id, LoopRunState::Skipped("loop_missing".to_owned()))
+                .await;
             return;
         }
         Err(err) => {
@@ -67,9 +72,11 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         }
     };
 
-    if loop_rec.paused {
-        let res = json!({ "reason": "loop_paused" }).to_string();
-        let _ = state.store.ack_loop_run(item.id, "skipped", Some(&res)).await;
+    if matches!(loop_rec.mode, LoopMode::Paused(_)) {
+        let _ = state
+            .store
+            .ack_loop_run(item.id, LoopRunState::Skipped("loop_paused".to_owned()))
+            .await;
         return;
     }
 
@@ -86,16 +93,23 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         .filter(|s| !s.trim().is_empty());
 
     let Some(thread_id) = thread_id else {
-        let res = json!({ "reason": "no_target_thread" }).to_string();
-        let _ = state.store.ack_loop_run(item.id, "skipped", Some(&res)).await;
+        let _ = state
+            .store
+            .ack_loop_run(item.id, LoopRunState::Skipped("no_target_thread".to_owned()))
+            .await;
         return;
     };
 
     let sandbox = match state.store.get_sandbox(thread_id).await {
         Ok(Some(s)) => s,
         Ok(None) => {
-            let res = json!({ "reason": "no_target_sandbox", "thread_id": thread_id }).to_string();
-            let _ = state.store.ack_loop_run(item.id, "skipped", Some(&res)).await;
+            let _ = state
+                .store
+                .ack_loop_run(
+                    item.id,
+                    LoopRunState::Skipped(format!("no_target_sandbox:{thread_id}")),
+                )
+                .await;
             return;
         }
         Err(err) => {
@@ -110,15 +124,26 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
         .await
         .unwrap_or(SandboxState::Missing);
     if status == SandboxState::Missing {
-        let res = json!({ "reason": "sandbox_missing", "sandbox": sandbox.sandbox_name }).to_string();
-        let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
+        let _ = state
+            .store
+            .ack_loop_run(
+                item.id,
+                LoopRunState::Failed(format!("sandbox_missing:{}", sandbox.sandbox_name)),
+            )
+            .await;
         return;
     }
+
     let mut woke = false;
     if status == SandboxState::Stopped {
         if let Err(err) = state.driver.start(&sandbox.sandbox_name).await {
-            let res = json!({ "error": format!("failed to wake sandbox: {err}") }).to_string();
-            let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
+            let _ = state
+                .store
+                .ack_loop_run(
+                    item.id,
+                    LoopRunState::Failed(format!("failed to wake sandbox: {err}")),
+                )
+                .await;
             return;
         }
         woke = true;
@@ -126,18 +151,23 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
             .store
             .update_sandbox_state(
                 &sandbox.thread_id,
-                "running",
-                "running",
-                sandbox.session_id.as_deref(),
+                DesiredSandboxState::Running,
+                SandboxLifecycle::Running(sandbox.session_id().map(ToOwned::to_owned)),
             )
             .await;
     }
 
-    let (Some(session_id), Some(prompt_text)) =
-        (sandbox.session_id.as_deref().filter(|s| !s.is_empty()), prompt)
-    else {
-        let res = json!({ "woke": woke, "dispatched": false, "reason": "missing_session_or_prompt" }).to_string();
-        let _ = state.store.ack_loop_run(item.id, "dispatched", Some(&res)).await;
+    let (Some(session_id), Some(prompt_text)) = (
+        sandbox.session_id().filter(|s| !s.is_empty()),
+        prompt,
+    ) else {
+        let _ = state
+            .store
+            .ack_loop_run(
+                item.id,
+                LoopRunState::Skipped("missing_session_or_prompt".to_owned()),
+            )
+            .await;
         return;
     };
 
@@ -170,23 +200,40 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                let res = json!({ "status": resp.status().as_u16(), "request_id": request_id, "woke": woke }).to_string();
-                let _ = state.store.ack_loop_run(item.id, "dispatched", Some(&res)).await;
+                let _ = state
+                    .store
+                    .ack_loop_run(
+                        item.id,
+                        LoopRunState::Dispatched(DispatchedLoopRun {
+                            request_id: request_id.clone(),
+                            woke_sandbox: woke,
+                        }),
+                    )
+                    .await;
                 return;
             }
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 let text = resp.text().await.unwrap_or_default();
-                let res = json!({ "status": code, "error": text }).to_string();
-                let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
+                let reason = if text.trim().is_empty() {
+                    format!("http_{code}")
+                } else {
+                    format!("http_{code}: {text}")
+                };
+                let _ = state
+                    .store
+                    .ack_loop_run(item.id, LoopRunState::Failed(reason))
+                    .await;
                 return;
             }
             Err(err) if attempt + 1 < max_attempts && err.is_connect() => {
                 tokio::time::sleep(state.wake_retry_delay).await;
             }
             Err(err) => {
-                let res = json!({ "error": err.to_string() }).to_string();
-                let _ = state.store.ack_loop_run(item.id, "failed", Some(&res)).await;
+                let _ = state
+                    .store
+                    .ack_loop_run(item.id, LoopRunState::Failed(err.to_string()))
+                    .await;
                 return;
             }
         }

@@ -144,6 +144,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BootstrapAuthPolicy;
     use crate::core_api::{PARENT_BUSY, PARENT_ON_COMPUTER};
     use crate::stdb_client::{
         MemoryStore, SandboxRecord, SpacetimeStore, now_ms, parse_sats_bytes, parse_sats_opt,
@@ -153,8 +154,12 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use cloudroom_lxc_driver::{
-        BoxFuture, CreateSandboxOptions, ExecOptions, ExecResult, HostHealth, LxcBackendKind,
-        LxcError, SandboxState, SandboxSummary,
+        BoxFuture, CreateSandboxOptions, ExecOptions, ExecOutcome, ExecResult, HostHealth,
+        LxcBackendKind, LxcError, SandboxState, SandboxSummary,
+    };
+    use cloudroom_selfhost_protocol::{
+        DesiredSandboxState, DispatchedLoopRun, LoopMode, LoopRunState, RelayAction,
+        RelayDeliveryState, SandboxLifecycle, SandboxPort,
     };
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -286,11 +291,10 @@ mod tests {
             _options: ExecOptions,
         ) -> BoxFuture<'_, Result<ExecResult, LxcError>> {
             Box::pin(async move {
-                Ok(ExecResult {
+                Ok(ExecOutcome::Exited {
                     exit_code: Some(0),
                     stdout: String::new(),
                     stderr: String::new(),
-                    timed_out: false,
                 })
             })
         }
@@ -333,7 +337,7 @@ mod tests {
             account_id: "00000000-0000-4000-8000-000000000001".to_owned(),
             account_email: "selfhost@local.invalid".to_owned(),
             desktop_token: "a".repeat(64),
-            bootstrap_token: bootstrap_token.map(ToOwned::to_owned),
+            bootstrap_auth: BootstrapAuthPolicy::from_env(bootstrap_token.map(ToOwned::to_owned)),
             sandbox_template: "cloudroom-sandbox".to_owned(),
             sandbox_profiles: vec!["cloudroom-sandbox".to_owned()],
             sandbox_memory_limit: "8GiB".to_owned(),
@@ -406,21 +410,20 @@ mod tests {
                                         { "name": { "some": "core_port" } },
                                         { "name": { "some": "core_url" } },
                                         { "name": { "some": "core_token" } },
-                                        { "name": { "some": "session_id" } },
                                         { "name": { "some": "parent_thread_id" } },
                                         { "name": { "some": "environment_id" } },
                                         { "name": { "some": "secrets_json" } },
                                         { "name": { "some": "allow_mac" } },
                                         { "name": { "some": "gpu_attached" } },
                                         { "name": { "some": "desired_state" } },
-                                        { "name": { "some": "actual_state" } },
+                                        { "name": { "some": "lifecycle" } },
                                         { "name": { "some": "generation" } }
                                     ]
                                 },
                                 "rows": [[
                                     "thr_1", "cr-thr-1", "st_1", 20001, "http://127.0.0.1:20001", "tok1",
-                                    { "some": "cr_1" }, { "none": [] }, { "none": [] }, { "none": [] },
-                                    true, false, "running", "running", 1
+                                    { "none": [] }, { "none": [] }, { "none": [] },
+                                    true, false, { "Running": [] }, { "Running": { "some": "cr_1" } }, 1
                                 ]]
                             }]))
                             .into_response()
@@ -461,9 +464,11 @@ mod tests {
         );
         let sbx = store.get_sandbox("thr_1").await.unwrap().unwrap();
         assert_eq!(sbx.thread_id, "thr_1");
-        assert_eq!(sbx.session_id.as_deref(), Some("cr_1"));
+        assert_eq!(sbx.session_id(), Some("cr_1"));
         assert_eq!(sbx.parent_thread_id, None);
-        assert_eq!(sbx.core_port, 20001);
+        assert_eq!(sbx.core_port.get(), 20001);
+        assert_eq!(sbx.desired_state, DesiredSandboxState::Running);
+        assert_eq!(sbx.lifecycle, SandboxLifecycle::Running(Some("cr_1".to_owned())));
 
         let err = store
             .put_history_chunk(
@@ -581,17 +586,16 @@ mod tests {
                 thread_id: "thr_h1".to_owned(),
                 sandbox_name: "cr-thr-h1".to_owned(),
                 store_id: "st_h1".to_owned(),
-                core_port: 20010,
+                core_port: SandboxPort::new(20010).unwrap(),
                 core_url: "http://127.0.0.1:20010".to_owned(),
                 core_token: "core-tok-1".to_owned(),
-                session_id: Some("cr_s1".to_owned()),
                 parent_thread_id: None,
                 environment_id: None,
                 secrets: None,
                 allow_mac: true,
                 gpu_attached: false,
-                desired_state: "running".to_owned(),
-                actual_state: "running".to_owned(),
+                desired_state: DesiredSandboxState::Running,
+                lifecycle: SandboxLifecycle::Running(Some("cr_s1".to_owned())),
                 generation: 1,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -740,17 +744,16 @@ mod tests {
                 thread_id: "thr_parent".to_owned(),
                 sandbox_name: "cr-thr-parent".to_owned(),
                 store_id: "st_parent".to_owned(),
-                core_port: core_addr.port(),
+                core_port: SandboxPort::new(20019).unwrap(),
                 core_url: format!("http://{core_addr}"),
                 core_token: "parent-tok".to_owned(),
-                session_id: Some("cr_parent".to_owned()),
                 parent_thread_id: None,
                 environment_id: None,
                 secrets: None,
                 allow_mac: true,
                 gpu_attached: false,
-                desired_state: "stopped".to_owned(),
-                actual_state: "stopped".to_owned(),
+                desired_state: DesiredSandboxState::Stopped,
+                lifecycle: SandboxLifecycle::Stopped(Some("cr_parent".to_owned())),
                 generation: 1,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -764,17 +767,16 @@ mod tests {
                 thread_id: "thr_child".to_owned(),
                 sandbox_name: "cr-thr-child".to_owned(),
                 store_id: "st_child".to_owned(),
-                core_port: 20020,
+                core_port: SandboxPort::new(20020).unwrap(),
                 core_url: "http://127.0.0.1:20020".to_owned(),
                 core_token: "child-tok".to_owned(),
-                session_id: Some("cr_child".to_owned()),
                 parent_thread_id: Some("thr_parent".to_owned()),
                 environment_id: None,
                 secrets: None,
                 allow_mac: true,
                 gpu_attached: false,
-                desired_state: "running".to_owned(),
-                actual_state: "running".to_owned(),
+                desired_state: DesiredSandboxState::Running,
+                lifecycle: SandboxLifecycle::Running(Some("cr_child".to_owned())),
                 generation: 1,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -788,17 +790,16 @@ mod tests {
                 thread_id: "thr_orphan".to_owned(),
                 sandbox_name: "cr-thr-orphan".to_owned(),
                 store_id: "st_orphan".to_owned(),
-                core_port: 20021,
+                core_port: SandboxPort::new(20021).unwrap(),
                 core_url: "http://127.0.0.1:20021".to_owned(),
                 core_token: "orphan-tok".to_owned(),
-                session_id: Some("cr_orphan".to_owned()),
                 parent_thread_id: Some("thr_local_mac".to_owned()),
                 environment_id: None,
                 secrets: None,
                 allow_mac: true,
                 gpu_attached: false,
-                desired_state: "running".to_owned(),
-                actual_state: "running".to_owned(),
+                desired_state: DesiredSandboxState::Running,
+                lifecycle: SandboxLifecycle::Running(Some("cr_orphan".to_owned())),
                 generation: 1,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -838,7 +839,10 @@ mod tests {
             json!({ "request_id": "relay_123", "action": "tell", "text": "hello parent" })
         );
         assert_eq!(sender.as_deref(), Some("thr_child"));
-        assert_eq!(store.relay_messages()[0].status, "delivered");
+        assert_eq!(
+            store.relay_messages()[0].delivery,
+            RelayDeliveryState::Delivered
+        );
 
         // Local parent missing -> 410 verbatim PARENT_ON_COMPUTER
         let gone = client
@@ -982,17 +986,16 @@ mod tests {
                 thread_id: "thr_loop".to_owned(),
                 sandbox_name: "room-thr-loop".to_owned(),
                 store_id: "st_loop".to_owned(),
-                core_port: 20_020,
+                core_port: SandboxPort::new(20_020).unwrap(),
                 core_url: target_base,
                 core_token: "loop-core-tok".to_owned(),
-                session_id: Some("cr_loop_sess".to_owned()),
                 parent_thread_id: None,
                 environment_id: None,
                 secrets: None,
                 allow_mac: true,
                 gpu_attached: false,
-                desired_state: "stopped".to_owned(),
-                actual_state: "stopped".to_owned(),
+                desired_state: DesiredSandboxState::Stopped,
+                lifecycle: SandboxLifecycle::Stopped(Some("cr_loop_sess".to_owned())),
                 generation: 1,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -1011,8 +1014,7 @@ mod tests {
                     .as_object()
                     .unwrap()
                     .clone(),
-                interval_secs: Some(900),
-                paused: false,
+                mode: LoopMode::Active(900),
                 last_run_at_ms: None,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -1029,8 +1031,7 @@ mod tests {
                     .as_object()
                     .unwrap()
                     .clone(),
-                interval_secs: Some(900),
-                paused: true,
+                mode: LoopMode::Paused(900),
                 last_run_at_ms: None,
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -1052,7 +1053,161 @@ mod tests {
         assert_eq!(sent[0]["text"], "check health");
 
         let items = store.outbox_items();
-        assert_eq!(items.iter().find(|i| i.id == id1).unwrap().status, "dispatched");
-        assert_eq!(items.iter().find(|i| i.id == id2).unwrap().status, "skipped");
+        assert_eq!(
+            items.iter().find(|i| i.id == id1).unwrap().state,
+            LoopRunState::Dispatched(DispatchedLoopRun {
+                request_id: format!("loop_{id1}"),
+                woke_sandbox: true,
+            })
+        );
+        assert_eq!(
+            items.iter().find(|i| i.id == id2).unwrap().state,
+            LoopRunState::Skipped("loop_paused".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_state_machines_reject_illegal_transitions() {
+        let store = Arc::new(MemoryStore::new());
+        let now = now_ms();
+
+        // 1. SandboxLifecycle: Missing -> Stopped is forbidden
+        store
+            .upsert_sandbox(SandboxRecord {
+                thread_id: "thr_sm".to_owned(),
+                sandbox_name: "cr-thr-sm".to_owned(),
+                store_id: "st_sm".to_owned(),
+                core_port: SandboxPort::new(20_050).unwrap(),
+                core_url: "http://127.0.0.1:20050".to_owned(),
+                core_token: "tok".to_owned(),
+                parent_thread_id: None,
+                environment_id: None,
+                secrets: None,
+                allow_mac: true,
+                gpu_attached: false,
+                desired_state: DesiredSandboxState::Stopped,
+                lifecycle: SandboxLifecycle::Missing,
+                generation: 1,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .update_sandbox_state(
+                    "thr_sm",
+                    DesiredSandboxState::Stopped,
+                    SandboxLifecycle::Stopped(None),
+                )
+                .await
+                .is_err()
+        );
+
+        // 2. RelayDeliveryState: terminal Delivered cannot transition again; empty Failed rejected
+        let rid = store
+            .enqueue_relay("thr_a", "thr_b", "req_1", RelayAction::Tell, "{}")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .ack_relay(rid, RelayDeliveryState::Failed("   ".to_owned()))
+                .await
+                .is_err()
+        );
+        store
+            .ack_relay(rid, RelayDeliveryState::Delivered)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .ack_relay(rid, RelayDeliveryState::Failed("late".to_owned()))
+                .await
+                .is_err()
+        );
+
+        // 3. LoopMode: Active(0) rejected
+        assert!(
+            store
+                .upsert_loop(crate::stdb_client::LoopRecord {
+                    id: "loop_bad".to_owned(),
+                    project_id: "proj_1".to_owned(),
+                    name: "Bad".to_owned(),
+                    schedule: Map::new(),
+                    payload: Map::new(),
+                    mode: LoopMode::Active(0),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    last_run_at_ms: None,
+                })
+                .await
+                .is_err()
+        );
+
+        // 4. LoopRunState: Pending -> Done forbidden (must go through Dispatched); Skipped is terminal
+        let oid = store.push_outbox("loop_1", "{}");
+        assert!(
+            store
+                .ack_loop_run(oid, LoopRunState::Done("{}".to_owned()))
+                .await
+                .is_err()
+        );
+        store
+            .ack_loop_run(oid, LoopRunState::Skipped("paused".to_owned()))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .ack_loop_run(oid, LoopRunState::Failed("late".to_owned()))
+                .await
+                .is_err()
+        );
+
+        // 5. ThreadLifecycleState via HTTP: invalid status -> 400, Deleted -> Active -> 409
+        let driver = Arc::new(MockDriver::default());
+        let cfg = test_config(None);
+        let token = cfg.desktop_token.clone();
+        let base = spawn_router(Arc::new(AppState::new(cfg, store, driver))).await;
+        let client = reqwest::Client::new();
+
+        let bad_status = client
+            .post(format!("{base}/api/stdb/sync/thread"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "thr_bad",
+                "projectId": "proj_1",
+                "status": "banana"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_status.status(), StatusCode::BAD_REQUEST);
+
+        let del = client
+            .post(format!("{base}/api/stdb/sync/thread"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "thr_del",
+                "projectId": "proj_1",
+                "status": "deleted"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+
+        let resurrect = client
+            .post(format!("{base}/api/stdb/sync/thread"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": "thr_del",
+                "projectId": "proj_1",
+                "status": "active"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resurrect.status(), StatusCode::CONFLICT);
     }
 }

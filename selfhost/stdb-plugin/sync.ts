@@ -17,11 +17,21 @@ export interface ProjectSummaryInput {
   defaultBranch?: string | null;
 }
 
+export type ThreadLifecycleStatus =
+  | "pending"
+  | "starting"
+  | "active"
+  | "idle"
+  | "stopping"
+  | "error"
+  | "archived"
+  | "deleted";
+
 export interface ThreadSummaryInput {
   id: string;
   projectId: string;
   title?: string | null;
-  status: string;
+  status: ThreadLifecycleStatus;
   parentThreadId?: string | null;
   sandboxThreadId?: string | null;
 }
@@ -161,6 +171,33 @@ export function normalizeProject(raw: Record<string, unknown>): ProjectSummaryIn
   return { id, name, repoUrl, defaultBranch };
 }
 
+export function normalizeThreadStatus(raw: unknown): ThreadLifecycleStatus {
+  if (typeof raw !== "string") return "idle";
+  switch (raw.trim().toLowerCase()) {
+    case "pending":
+      return "pending";
+    case "starting":
+      return "starting";
+    case "active":
+    case "running":
+      return "active";
+    case "stopping":
+      return "stopping";
+    case "error":
+    case "failed":
+      return "error";
+    case "archived":
+      return "archived";
+    case "deleted":
+      return "deleted";
+    case "idle":
+    case "waiting":
+    case "open":
+    default:
+      return "idle";
+  }
+}
+
 export function normalizeThread(raw: Record<string, unknown>): ThreadSummaryInput | null {
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   const projectId =
@@ -169,12 +206,10 @@ export function normalizeThread(raw: Record<string, unknown>): ThreadSummaryInpu
       : "proj_personal";
   if (!id) return null;
   const title = typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : null;
-  const status =
+  const status: ThreadLifecycleStatus =
     typeof raw.archivedAt === "number" || typeof raw.archivedAt === "string"
       ? "archived"
-      : typeof raw.status === "string" && raw.status.trim()
-        ? raw.status.trim()
-        : "idle";
+      : normalizeThreadStatus(raw.status);
   const parentThreadId =
     typeof raw.parentThreadId === "string" && raw.parentThreadId.trim()
       ? raw.parentThreadId.trim()

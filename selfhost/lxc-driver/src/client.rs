@@ -74,10 +74,18 @@ pub struct LxcRawResponse {
     pub body: Vec<u8>,
 }
 
+/// Mutually exclusive HTTP request body (prevents supplying both JSON and raw bytes).
+#[derive(Debug, Clone, Default)]
+pub enum RequestBody {
+    #[default]
+    Empty,
+    Json(serde_json::Value),
+    Raw(Vec<u8>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LxcRequestOptions {
-    pub json_body: Option<serde_json::Value>,
-    pub raw_body: Option<Vec<u8>>,
+    pub body: RequestBody,
     pub headers: BTreeMap<String, String>,
     pub timeout: Option<Duration>,
 }
@@ -291,23 +299,36 @@ fn try_parse_error_message(body: &[u8]) -> (String, Option<i64>) {
     (trimmed.chars().take(500).collect(), None)
 }
 
+/// Explicit client endpoint state: a misconfigured client cannot accidentally dial a socket.
+#[derive(Debug, Clone)]
+enum ClientEndpoint {
+    Ready {
+        backend: LxcBackendKind,
+        socket_path: String,
+    },
+    Misconfigured {
+        backend: LxcBackendKind,
+        socket_path: String,
+        reason: String,
+    },
+}
+
 /// Low-level HTTP/1.1 client over the Incus/LXD Unix domain socket (`/1.0/...`).
 #[derive(Debug, Clone)]
 pub struct LxcClient {
-    backend: LxcBackendKind,
-    socket_path: String,
+    endpoint: ClientEndpoint,
     default_timeout: Duration,
-    config_error: Option<String>,
 }
 
 impl LxcClient {
     #[must_use]
     pub fn new(socket_path: impl Into<String>, backend: LxcBackendKind) -> Self {
         Self {
-            backend,
-            socket_path: socket_path.into(),
+            endpoint: ClientEndpoint::Ready {
+                backend,
+                socket_path: socket_path.into(),
+            },
             default_timeout: DEFAULT_TIMEOUT,
-            config_error: None,
         }
     }
 
@@ -315,21 +336,25 @@ impl LxcClient {
     pub fn auto() -> Self {
         match detect_backend() {
             Ok(detected) => Self::new(detected.socket_path, detected.backend),
-            Err(LxcError::Config(msg)) => Self {
-                backend: LxcBackendKind::Incus,
-                socket_path: DEFAULT_SOCKET_CANDIDATES[0].1.to_owned(),
+            Err(LxcError::Config(reason)) => Self {
+                endpoint: ClientEndpoint::Misconfigured {
+                    backend: LxcBackendKind::Incus,
+                    socket_path: DEFAULT_SOCKET_CANDIDATES[0].1.to_owned(),
+                    reason,
+                },
                 default_timeout: DEFAULT_TIMEOUT,
-                config_error: Some(msg),
             },
             Err(LxcError::NoSocket { .. }) => Self::new(
                 DEFAULT_SOCKET_CANDIDATES[0].1,
                 DEFAULT_SOCKET_CANDIDATES[0].0,
             ),
             Err(other) => Self {
-                backend: LxcBackendKind::Incus,
-                socket_path: DEFAULT_SOCKET_CANDIDATES[0].1.to_owned(),
+                endpoint: ClientEndpoint::Misconfigured {
+                    backend: LxcBackendKind::Incus,
+                    socket_path: DEFAULT_SOCKET_CANDIDATES[0].1.to_owned(),
+                    reason: other.to_string(),
+                },
                 default_timeout: DEFAULT_TIMEOUT,
-                config_error: Some(other.to_string()),
             },
         }
     }
@@ -342,17 +367,23 @@ impl LxcClient {
 
     #[must_use]
     pub fn backend(&self) -> LxcBackendKind {
-        self.backend
+        match &self.endpoint {
+            ClientEndpoint::Ready { backend, .. }
+            | ClientEndpoint::Misconfigured { backend, .. } => *backend,
+        }
     }
 
     #[must_use]
     pub fn socket_path(&self) -> &str {
-        &self.socket_path
+        match &self.endpoint {
+            ClientEndpoint::Ready { socket_path, .. }
+            | ClientEndpoint::Misconfigured { socket_path, .. } => socket_path,
+        }
     }
 
     #[must_use]
     pub fn header_prefix(&self) -> &'static str {
-        match self.backend {
+        match self.backend() {
             LxcBackendKind::Incus => "X-Incus",
             LxcBackendKind::Lxd => "X-LXD",
         }
@@ -382,23 +413,22 @@ impl LxcClient {
         path: &str,
         options: LxcRequestOptions,
     ) -> Result<LxcRawResponse, LxcError> {
-        if let Some(err) = &self.config_error {
-            return Err(LxcError::Config(err.clone()));
-        }
+        let socket_path = match &self.endpoint {
+            ClientEndpoint::Ready { socket_path, .. } => socket_path.clone(),
+            ClientEndpoint::Misconfigured { reason, .. } => {
+                return Err(LxcError::Config(reason.clone()));
+            }
+        };
 
         let timeout = options.timeout.unwrap_or(self.default_timeout);
-        let socket_path = self.socket_path.clone();
         let method_for_err = method.clone();
         let path_for_err = path.to_owned();
 
-        let (payload, default_content_type): (Vec<u8>, Option<&'static str>) =
-            if let Some(raw) = options.raw_body {
-                (raw, Some("application/octet-stream"))
-            } else if let Some(json) = options.json_body {
-                (serde_json::to_vec(&json)?, Some("application/json"))
-            } else {
-                (Vec::new(), None)
-            };
+        let (payload, default_content_type): (Vec<u8>, Option<&'static str>) = match options.body {
+            RequestBody::Empty => (Vec::new(), None),
+            RequestBody::Json(json) => (serde_json::to_vec(&json)?, Some("application/json")),
+            RequestBody::Raw(raw) => (raw, Some("application/octet-stream")),
+        };
 
         let mut req_builder = Request::builder()
             .method(method)

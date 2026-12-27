@@ -3,15 +3,18 @@ pub mod driver;
 pub mod error;
 pub mod types;
 
-pub use client::{DEFAULT_SOCKET_CANDIDATES, DetectedBackend, LxcClient, detect_backend};
+pub use client::{
+    DEFAULT_SOCKET_CANDIDATES, DetectedBackend, LxcClient, LxcRequestOptions, RequestBody,
+    detect_backend,
+};
 pub use driver::{
     CORE_ENV_PATH, CORE_PORT_INTERNAL, LxcSandboxDriver, PORT_MAX, PORT_MIN, serialize_env_file,
     validate_sandbox_name,
 };
 pub use error::LxcError;
 pub use types::{
-    BoxFuture, CreateSandboxOptions, ExecOptions, ExecResult, HostHealth, LxcBackendKind,
-    SandboxDriver, SandboxState, SandboxSummary,
+    BoxFuture, CreateSandboxOptions, ExecOptions, ExecOutcome, ExecResult, HostHealth,
+    LxcBackendKind, SandboxDriver, SandboxState, SandboxSummary,
 };
 
 #[cfg(test)]
@@ -660,10 +663,10 @@ mod tests {
             .exec("room-ex", vec!["echo".to_owned(), "hi".to_owned()], ExecOptions::default())
             .await
             .expect("exec ok");
-        assert!(!ok.timed_out);
-        assert_eq!(ok.exit_code, Some(7));
-        assert_eq!(ok.stdout, "hello stdout");
-        assert_eq!(ok.stderr, "hello stderr");
+        assert!(!ok.timed_out());
+        assert_eq!(ok.exit_code(), Some(7));
+        assert_eq!(ok.stdout(), "hello stdout");
+        assert_eq!(ok.stderr(), "hello stderr");
 
         let timed = driver
             .exec(
@@ -676,8 +679,9 @@ mod tests {
             )
             .await
             .expect("exec timeout result");
-        assert!(timed.timed_out);
-        assert_eq!(timed.exit_code, None);
+        assert_eq!(timed, ExecOutcome::TimedOut);
+        assert!(timed.timed_out());
+        assert_eq!(timed.exit_code(), None);
 
         let recorded = server.requests.lock().await;
         assert!(recorded.iter().any(|r| r.method == "DELETE" && r.target.ends_with("/out.log")));

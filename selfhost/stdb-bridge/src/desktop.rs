@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::auth::{verify_bootstrap_auth, verify_desktop_auth};
+use crate::auth::{authenticate_desktop, verify_bootstrap_auth};
 use crate::config::{BridgeConfig, random_hex_32};
 use crate::stdb_client::{LoopRecord, SandboxRecord, StateStore, StoreError, now_ms, unix_ms_to_iso8601};
 use axum::Json;
@@ -7,6 +7,10 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use cloudroom_lxc_driver::{CreateSandboxOptions, SandboxState};
+use cloudroom_selfhost_protocol::{
+    AutoDeletePolicy, DesiredSandboxState, LoopMode, SandboxLifecycle, SandboxPort,
+    ThreadAccessLevel,
+};
 use http::{HeaderMap, Method, StatusCode};
 use ring::digest::{SHA256, digest};
 use serde_json::{Map, Value, json};
@@ -240,24 +244,56 @@ fn build_reach(rec: &SandboxRecord) -> Value {
     })
 }
 
-fn build_view(
-    thread: &str,
-    view_state: &str,
-    rec: Option<&SandboxRecord>,
-    startup: Option<(&str, u64)>,
-) -> Value {
+#[derive(Debug, Clone, Copy)]
+enum WakeSource {
+    Template,
+    Resume,
+    Reuse,
+}
+
+impl WakeSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Template => "template",
+            Self::Resume => "resume",
+            Self::Reuse => "reuse",
+        }
+    }
+}
+
+/// Valid API view states for `/api/desktop/sandboxes`.
+///
+/// Unrepresentable invalid state: `Awake` always carries a `SandboxRecord` (guaranteeing
+/// `origin`, `coreUrl`, `token`, and `reach`), and only `Awake` can attach `startup` timing.
+enum SandboxViewState<'a> {
+    New,
+    Awake {
+        record: &'a SandboxRecord,
+        startup: Option<(WakeSource, u64)>,
+    },
+    Asleep(Option<&'a SandboxRecord>),
+    Archived,
+    Deleted,
+}
+
+fn build_view(thread: &str, view: SandboxViewState<'_>) -> Value {
+    let (state_str, generation, awake_record, startup) = match view {
+        SandboxViewState::New => ("new", 1, None, None),
+        SandboxViewState::Awake { record, startup } => {
+            ("awake", record.generation, Some(record), startup)
+        }
+        SandboxViewState::Asleep(rec) => ("asleep", rec.map(|r| r.generation).unwrap_or(1), None, None),
+        SandboxViewState::Archived => ("archived", 1, None, None),
+        SandboxViewState::Deleted => ("deleted", 1, None, None),
+    };
+
     let mut obj = Map::new();
     obj.insert("thread".to_owned(), json!(thread));
-    obj.insert("state".to_owned(), json!(view_state));
-    obj.insert(
-        "generation".to_owned(),
-        json!(rec.map(|r| r.generation).unwrap_or(1)),
-    );
+    obj.insert("state".to_owned(), json!(state_str));
+    obj.insert("generation".to_owned(), json!(generation));
     obj.insert("issue".to_owned(), Value::Null);
     obj.insert("vps".to_owned(), json!(true));
-    if view_state == "awake"
-        && let Some(r) = rec
-    {
+    if let Some(r) = awake_record {
         obj.insert("origin".to_owned(), json!(r.core_url));
         obj.insert("coreUrl".to_owned(), json!(r.core_url));
         obj.insert("token".to_owned(), json!(r.core_token));
@@ -266,7 +302,7 @@ fn build_view(
     if let Some((source, duration_ms)) = startup {
         obj.insert(
             "startup".to_owned(),
-            json!({ "source": source, "duration_ms": duration_ms }),
+            json!({ "source": source.as_str(), "duration_ms": duration_ms }),
         );
     }
     Value::Object(obj)
@@ -362,16 +398,15 @@ async fn ensure_sandbox_awake(
     let (mut record, source) = if let Some(mut rec) = existing.clone()
         && status == SandboxState::Running
     {
-        if let Some(s) = non_empty_str(body.get("session")) {
-            rec.session_id = Some(s);
-        }
+        let next_session = non_empty_str(body.get("session"))
+            .or_else(|| rec.session_id().map(ToOwned::to_owned));
         if let Some(p) = non_empty_str(body.get("parent")) {
             rec.parent_thread_id = Some(p);
         }
-        rec.desired_state = "running".to_owned();
-        rec.actual_state = "running".to_owned();
+        rec.desired_state = DesiredSandboxState::Running;
+        rec.lifecycle = SandboxLifecycle::Running(next_session);
         rec.updated_at_ms = now_ms();
-        (rec, "reuse")
+        (rec, WakeSource::Reuse)
     } else if let Some(mut rec) = existing.clone()
         && status == SandboxState::Stopped
     {
@@ -380,16 +415,15 @@ async fn ensure_sandbox_awake(
             .start(&sandbox_name)
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(s) = non_empty_str(body.get("session")) {
-            rec.session_id = Some(s);
-        }
+        let next_session = non_empty_str(body.get("session"))
+            .or_else(|| rec.session_id().map(ToOwned::to_owned));
         if let Some(p) = non_empty_str(body.get("parent")) {
             rec.parent_thread_id = Some(p);
         }
-        rec.desired_state = "running".to_owned();
-        rec.actual_state = "running".to_owned();
+        rec.desired_state = DesiredSandboxState::Running;
+        rec.lifecycle = SandboxLifecycle::Running(next_session);
         rec.updated_at_ms = now_ms();
-        (rec, "resume")
+        (rec, WakeSource::Resume)
     } else {
         let used_ports: Vec<u16> = state
             .store
@@ -397,7 +431,7 @@ async fn ensure_sandbox_awake(
             .await
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|s| s.core_port)
+            .map(|s| s.core_port.get())
             .collect();
         let core_port = state
             .driver
@@ -459,6 +493,7 @@ async fn ensure_sandbox_awake(
             )
             .await
             .map_err(|e| e.to_string())?;
+        let valid_port = SandboxPort::new(created_port).map_err(|e| e.to_string())?;
 
         if safe_status(state, &created_name).await != SandboxState::Running {
             state
@@ -469,28 +504,28 @@ async fn ensure_sandbox_awake(
         }
 
         let now = now_ms();
+        let initial_session = non_empty_str(body.get("session"))
+            .or_else(|| existing.as_ref().and_then(|r| r.session_id().map(ToOwned::to_owned)));
         let rec = SandboxRecord {
             thread_id: thread.to_owned(),
             sandbox_name: created_name,
             store_id,
-            core_port: created_port,
-            core_url: format!("http://127.0.0.1:{created_port}"),
+            core_port: valid_port,
+            core_url: format!("http://127.0.0.1:{}", valid_port.get()),
             core_token,
-            session_id: non_empty_str(body.get("session"))
-                .or_else(|| existing.as_ref().and_then(|r| r.session_id.clone())),
             parent_thread_id: non_empty_str(body.get("parent"))
                 .or_else(|| existing.as_ref().and_then(|r| r.parent_thread_id.clone())),
             environment_id,
             secrets,
             allow_mac,
             gpu_attached: attach_gpu,
-            desired_state: "running".to_owned(),
-            actual_state: "running".to_owned(),
+            desired_state: DesiredSandboxState::Running,
+            lifecycle: SandboxLifecycle::Running(initial_session),
             generation: existing.as_ref().map(|r| r.generation).unwrap_or(1),
             created_at_ms: existing.as_ref().map(|r| r.created_at_ms).unwrap_or(now),
             updated_at_ms: now,
         };
-        (rec, "template")
+        (rec, WakeSource::Template)
     };
 
     record = state
@@ -501,7 +536,13 @@ async fn ensure_sandbox_awake(
     let duration_ms = started.elapsed().as_millis() as u64;
     Ok((
         StatusCode::OK,
-        build_view(thread, "awake", Some(&record), Some((source, duration_ms))),
+        build_view(
+            thread,
+            SandboxViewState::Awake {
+                record: &record,
+                startup: Some((source, duration_ms)),
+            },
+        ),
     ))
 }
 
@@ -543,19 +584,17 @@ async fn handle_sandboxes(
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
             };
             let Some(rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? else {
-                return Ok((StatusCode::OK, build_view(&thread, "new", None, None)));
+                return Ok((StatusCode::OK, build_view(&thread, SandboxViewState::New)));
             };
-            match safe_status(state, &rec.sandbox_name).await {
-                SandboxState::Running => {
-                    Ok((StatusCode::OK, build_view(&thread, "awake", Some(&rec), None)))
-                }
-                SandboxState::Stopped => {
-                    Ok((StatusCode::OK, build_view(&thread, "asleep", Some(&rec), None)))
-                }
-                SandboxState::Missing => {
-                    Ok((StatusCode::OK, build_view(&thread, "new", None, None)))
-                }
-            }
+            let view = match safe_status(state, &rec.sandbox_name).await {
+                SandboxState::Running => SandboxViewState::Awake {
+                    record: &rec,
+                    startup: None,
+                },
+                SandboxState::Stopped => SandboxViewState::Asleep(Some(&rec)),
+                SandboxState::Missing => SandboxViewState::New,
+            };
+            Ok((StatusCode::OK, build_view(&thread, view)))
         }
         "mode" => Ok((
             StatusCode::OK,
@@ -681,7 +720,7 @@ async fn handle_sandboxes(
                         "coreUrl": rec.core_url,
                         "origin": rec.core_url,
                         "storeId": rec.store_id,
-                        "session": rec.session_id,
+                        "session": rec.session_id(),
                         "parent": rec.parent_thread_id,
                         "environment": rec.environment_id,
                         "gpuAttached": rec.gpu_attached,
@@ -696,31 +735,33 @@ async fn handle_sandboxes(
             let Some(thread) = non_empty_str(body.get("thread")) else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
             };
-            let desired = if action == "archive" {
-                "archived"
+            let (desired, view) = if action == "archive" {
+                (DesiredSandboxState::Archived, SandboxViewState::Archived)
             } else {
-                "stopped"
+                (DesiredSandboxState::Stopped, SandboxViewState::Asleep(None))
             };
             if let Some(rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? {
-                if safe_status(state, &rec.sandbox_name).await == SandboxState::Running {
+                let status = safe_status(state, &rec.sandbox_name).await;
+                if status == SandboxState::Running {
                     state
                         .driver
                         .stop(&rec.sandbox_name, false)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
+                let next_lifecycle = match status {
+                    SandboxState::Missing => SandboxLifecycle::Missing,
+                    SandboxState::Running | SandboxState::Stopped => {
+                        SandboxLifecycle::Stopped(rec.session_id().map(ToOwned::to_owned))
+                    }
+                };
                 state
                     .store
-                    .update_sandbox_state(&thread, desired, "stopped", rec.session_id.as_deref())
+                    .update_sandbox_state(&thread, desired, next_lifecycle)
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            let view_state = if action == "archive" {
-                "archived"
-            } else {
-                "asleep"
-            };
-            Ok((StatusCode::OK, build_view(&thread, view_state, None, None)))
+            Ok((StatusCode::OK, build_view(&thread, view)))
         }
         "restore" => {
             let Some(thread) = non_empty_str(body.get("thread")) else {
@@ -730,9 +771,21 @@ async fn handle_sandboxes(
             if let Some(ref r) = rec
                 && safe_status(state, &r.sandbox_name).await == SandboxState::Running
             {
-                return Ok((StatusCode::OK, build_view(&thread, "awake", Some(r), None)));
+                return Ok((
+                    StatusCode::OK,
+                    build_view(
+                        &thread,
+                        SandboxViewState::Awake {
+                            record: r,
+                            startup: None,
+                        },
+                    ),
+                ));
             }
-            Ok((StatusCode::OK, build_view(&thread, "asleep", rec.as_ref(), None)))
+            Ok((
+                StatusCode::OK,
+                build_view(&thread, SandboxViewState::Asleep(rec.as_ref())),
+            ))
         }
         "delete" | "remove" => {
             let Some(thread) = non_empty_str(body.get("thread")) else {
@@ -756,7 +809,7 @@ async fn handle_sandboxes(
                 }
                 state.store.delete_sandbox(&thread).await.map_err(|e| e.to_string())?;
             }
-            Ok((StatusCode::OK, build_view(&thread, "deleted", None, None)))
+            Ok((StatusCode::OK, build_view(&thread, SandboxViewState::Deleted)))
         }
         "label" => {
             let Some(thread) = non_empty_str(body.get("thread")) else {
@@ -764,7 +817,13 @@ async fn handle_sandboxes(
             };
             if let Some(mut rec) = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())? {
                 if let Some(s) = non_empty_str(body.get("session")) {
-                    rec.session_id = Some(s);
+                    rec.lifecycle = match rec.lifecycle {
+                        SandboxLifecycle::Running(_) => SandboxLifecycle::Running(Some(s)),
+                        SandboxLifecycle::Stopped(_) | SandboxLifecycle::Provisioning => {
+                            SandboxLifecycle::Stopped(Some(s))
+                        }
+                        SandboxLifecycle::Missing => SandboxLifecycle::Missing,
+                    };
                 }
                 if body.get("parent") == Some(&Value::Null) {
                     rec.parent_thread_id = None;
@@ -785,7 +844,7 @@ async fn handle_sandboxes(
                     let updated_iso = unix_ms_to_iso8601(rec.updated_at_ms);
                     json!({
                         "thread": rec.thread_id,
-                        "session": normalize_session_id(rec.session_id.as_deref(), &rec.store_id),
+                        "session": normalize_session_id(rec.session_id(), &rec.store_id),
                         "project": "personal",
                         "project_name": null,
                         "repository": null,
@@ -823,15 +882,18 @@ async fn handle_sandboxes(
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing thread id." })));
             };
             let rec = state.store.get_sandbox(&thread).await.map_err(|e| e.to_string())?;
-            let view_state = match rec.as_ref() {
-                None => "new",
+            let view = match rec.as_ref() {
+                None => SandboxViewState::New,
                 Some(r) => match safe_status(state, &r.sandbox_name).await {
-                    SandboxState::Running => "awake",
-                    SandboxState::Stopped => "asleep",
-                    SandboxState::Missing => "new",
+                    SandboxState::Running => SandboxViewState::Awake {
+                        record: r,
+                        startup: None,
+                    },
+                    SandboxState::Stopped => SandboxViewState::Asleep(Some(r)),
+                    SandboxState::Missing => SandboxViewState::New,
                 },
             };
-            Ok((StatusCode::OK, build_view(&thread, view_state, rec.as_ref(), None)))
+            Ok((StatusCode::OK, build_view(&thread, view)))
         }
         "from_copy" | "codex" | "github" => Ok((StatusCode::OK, json!({ "ok": true }))),
         _ => {
@@ -1261,7 +1323,7 @@ fn format_loop_for_api(rec: &LoopRecord) -> Value {
         "cron": schedule.get("cron").and_then(Value::as_str),
         "timezone": schedule.get("timezone").and_then(Value::as_str).unwrap_or("UTC"),
         "run_at": schedule.get("run_at").and_then(Value::as_str),
-        "enabled": !rec.paused,
+        "enabled": !rec.mode.is_paused(),
         "next_run_at": schedule.get("next_run_at").and_then(Value::as_str),
         "last_run_at": rec.last_run_at_ms.map(unix_ms_to_iso8601),
         "last_error": null,
@@ -1406,6 +1468,8 @@ async fn handle_automations(
                 .and_then(Value::as_u64)
                 .or_else(|| schedule.get("interval_secs").and_then(Value::as_u64));
 
+            let mode = LoopMode::from_parts(paused, interval_secs.unwrap_or(0));
+
             let rec = store
                 .upsert_loop(LoopRecord {
                     id,
@@ -1413,8 +1477,7 @@ async fn handle_automations(
                     name,
                     schedule,
                     payload,
-                    interval_secs,
-                    paused,
+                    mode,
                     created_at_ms: now,
                     updated_at_ms: now,
                     last_run_at_ms: None,
@@ -1450,19 +1513,23 @@ async fn handle_automations(
                     existing.payload.insert(key.to_owned(), v.clone());
                 }
             }
-            if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
-                existing.paused = !enabled;
+            let next_paused = if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                !enabled
             } else if let Some(paused) = body.get("paused").and_then(Value::as_bool) {
-                existing.paused = paused;
-            }
+                paused
+            } else {
+                existing.mode.is_paused()
+            };
+            let next_interval = body
+                .get("interval_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| existing.mode.interval_secs());
+            existing.mode = LoopMode::from_parts(next_paused, next_interval);
             if let Some(name) = non_empty_str(body.get("name")) {
                 existing.name = name;
             }
             if let Some(project) = body.get("project").and_then(Value::as_str) {
                 existing.project_id = project.to_owned();
-            }
-            if let Some(interval) = body.get("interval_secs").and_then(Value::as_u64) {
-                existing.interval_secs = Some(interval);
             }
             existing.updated_at_ms = now_ms();
             let updated = store.upsert_loop(existing).await.map_err(|e| e.to_string())?;
@@ -1506,9 +1573,9 @@ async fn handle_automations(
                 let now = now_ms();
                 for mut rec in store.list_loops().await.map_err(|e| e.to_string())? {
                     if rec.payload.get("thread_id").and_then(Value::as_str) == Some(thread)
-                        && !rec.paused
+                        && let LoopMode::Active(secs) = rec.mode
                     {
-                        rec.paused = true;
+                        rec.mode = LoopMode::Paused(secs);
                         rec.updated_at_ms = now;
                         store.upsert_loop(rec).await.map_err(|e| e.to_string())?;
                     }
@@ -1561,39 +1628,33 @@ async fn handle_thread_access(
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
     let settings = get_settings(store).await.map_err(|e| e.to_string())?;
-    let rank = |s: &str| match s {
-        "off" => Some(0u8),
-        "read" => Some(1),
-        "full" => Some(2),
-        _ => None,
-    };
     let current = settings
         .get("threadAccessLevel")
         .and_then(Value::as_str)
-        .filter(|s| rank(s).is_some())
-        .unwrap_or("full");
+        .and_then(|s| ThreadAccessLevel::parse(s).ok())
+        .unwrap_or(ThreadAccessLevel::Full);
     let action = body.get("action").and_then(Value::as_str).unwrap_or("get");
     if action == "get" {
-        return Ok((StatusCode::OK, json!({ "level": current })));
+        return Ok((StatusCode::OK, json!({ "level": current.as_str() })));
     }
-    let requested = body.get("level").and_then(Value::as_str).unwrap_or("");
-    let Some(req_rank) = rank(requested) else {
+    let raw_requested = body.get("level").and_then(Value::as_str).unwrap_or("");
+    let Ok(requested) = ThreadAccessLevel::parse(raw_requested) else {
         return Ok((
             StatusCode::BAD_REQUEST,
             json!({ "error": "Invalid thread access level." }),
         ));
     };
-    let next = if action == "lower" && rank(current).unwrap_or(2) < req_rank {
-        current
+    let next = if action == "lower" {
+        current.lower_to(requested)
     } else {
         requested
     };
     let mut patch = Map::new();
-    patch.insert("threadAccessLevel".to_owned(), json!(next));
+    patch.insert("threadAccessLevel".to_owned(), json!(next.as_str()));
     patch_settings(store, patch)
         .await
         .map_err(|e| e.to_string())?;
-    Ok((StatusCode::OK, json!({ "level": next })))
+    Ok((StatusCode::OK, json!({ "level": next.as_str() })))
 }
 
 async fn handle_auto_delete(
@@ -1607,32 +1668,30 @@ async fn handle_auto_delete(
     }
     if action == "set" {
         let days_val = body.get("days").unwrap_or(&Value::Null);
-        let valid = days_val.is_null()
-            || matches!(days_val.as_i64(), Some(30 | 90 | 180 | 365))
-                && days_val.as_f64().is_some_and(|f| f.fract() == 0.0);
-        if !valid {
+        let Ok(policy) = AutoDeletePolicy::from_json(days_val) else {
             return Ok((
                 StatusCode::BAD_REQUEST,
                 json!({ "error": "Invalid auto-delete days value." }),
             ));
-        }
+        };
+        let encoded = policy.to_json();
         let mut patch = Map::new();
-        patch.insert("autoDeleteDays".to_owned(), days_val.clone());
+        patch.insert("autoDeleteDays".to_owned(), encoded.clone());
         patch_settings(store, patch)
             .await
             .map_err(|e| e.to_string())?;
         return Ok((
             StatusCode::OK,
-            json!({ "days": days_val, "kept": null, "plan": null, "upgrade": null }),
+            json!({ "days": encoded, "kept": null, "plan": null, "upgrade": null }),
         ));
     }
-    let days = settings
+    let policy = settings
         .get("autoDeleteDays")
-        .and_then(Value::as_i64)
-        .filter(|d| matches!(d, 30 | 90 | 180 | 365));
+        .and_then(|v| AutoDeletePolicy::from_json(v).ok())
+        .unwrap_or(AutoDeletePolicy::Never);
     Ok((
         StatusCode::OK,
-        json!({ "days": days, "kept": null, "plan": null, "upgrade": null }),
+        json!({ "days": policy.to_json(), "kept": null, "plan": null, "upgrade": null }),
     ))
 }
 
@@ -1682,12 +1741,12 @@ pub async fn handle_desktop_route(
         return json_response(StatusCode::OK, build_handoff_response(&state.config));
     }
 
-    if !verify_desktop_auth(&headers, &state.config) {
+    let Some(_principal) = authenticate_desktop(&headers, &state.config) else {
         return json_response(
             StatusCode::UNAUTHORIZED,
             json!({ "error": "Unauthorized.", "code": "desktop_signed_out" }),
         );
-    }
+    };
 
     if route == "sign-out" {
         return json_response(StatusCode::OK, json!({ "ok": true }));

@@ -9,5 +9,6 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+cloudroom-selfhost-protocol = { path = "../protocol", features = ["stdb"] }
 log = { workspace = true }
 spacetimedb = { workspace = true }

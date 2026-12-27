@@ -1,9 +1,10 @@
 use crate::AppState;
-use crate::auth::verify_desktop_auth;
-use crate::stdb_client::{ProjectRecord, ThreadRowRecord, now_ms};
+use crate::auth::authenticate_desktop;
+use crate::stdb_client::{ProjectRecord, StoreError, ThreadRowRecord, now_ms};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
+use cloudroom_selfhost_protocol::{StateError, ThreadLifecycleState};
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +24,10 @@ fn bad_request(msg: impl Into<String>) -> Response {
         Json(json!({ "error": msg.into() })),
     )
         .into_response()
+}
+
+fn conflict(msg: impl Into<String>) -> Response {
+    (StatusCode::CONFLICT, Json(json!({ "error": msg.into() }))).into_response()
 }
 
 fn internal_error(msg: impl Into<String>) -> Response {
@@ -82,9 +87,9 @@ pub async fn handle_sync_project(
     headers: HeaderMap,
     Json(body): Json<SyncProjectPayload>,
 ) -> Response {
-    if !verify_desktop_auth(&headers, &state.config) {
+    let Some(_principal) = authenticate_desktop(&headers, &state.config) else {
         return unauthorized();
-    }
+    };
     if body.id.trim().is_empty() || body.name.trim().is_empty() {
         return bad_request("id and name are required.");
     }
@@ -108,21 +113,22 @@ pub async fn handle_sync_thread(
     headers: HeaderMap,
     Json(body): Json<SyncThreadPayload>,
 ) -> Response {
-    if !verify_desktop_auth(&headers, &state.config) {
+    let Some(_principal) = authenticate_desktop(&headers, &state.config) else {
         return unauthorized();
+    };
+    if body.id.trim().is_empty() || body.project_id.trim().is_empty() {
+        return bad_request("id and projectId are required.");
     }
-    if body.id.trim().is_empty()
-        || body.project_id.trim().is_empty()
-        || body.status.trim().is_empty()
-    {
-        return bad_request("id, projectId, and status are required.");
-    }
+    let status = match ThreadLifecycleState::parse(&body.status) {
+        Ok(valid) => valid,
+        Err(err) => return bad_request(err.to_string()),
+    };
     let now = now_ms();
     let rec = ThreadRowRecord {
         id: body.id.trim().to_owned(),
         project_id: body.project_id.trim().to_owned(),
         title: body.title.filter(|s| !s.trim().is_empty()),
-        status: body.status.trim().to_owned(),
+        status,
         parent_thread_id: body.parent_thread_id.filter(|s| !s.trim().is_empty()),
         sandbox_thread_id: body.sandbox_thread_id.filter(|s| !s.trim().is_empty()),
         created_at_ms: now,
@@ -130,6 +136,9 @@ pub async fn handle_sync_thread(
     };
     match state.store.upsert_thread_row(rec).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(StoreError::InvalidState(err @ StateError::IllegalTransition { .. })) => {
+            conflict(err.to_string())
+        }
         Err(err) => internal_error(err.to_string()),
     }
 }
@@ -139,9 +148,9 @@ pub async fn handle_sync_event(
     headers: HeaderMap,
     Json(body): Json<SyncEventPayload>,
 ) -> Response {
-    if !verify_desktop_auth(&headers, &state.config) {
+    let Some(_principal) = authenticate_desktop(&headers, &state.config) else {
         return unauthorized();
-    }
+    };
     let items = match body {
         SyncEventPayload::Batch { events } => events,
         SyncEventPayload::Single(item) => vec![item],
@@ -179,9 +188,9 @@ pub async fn handle_snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !verify_desktop_auth(&headers, &state.config) {
+    let Some(_principal) = authenticate_desktop(&headers, &state.config) else {
         return unauthorized();
-    }
+    };
     let projects = match state.store.list_projects().await {
         Ok(v) => v,
         Err(err) => return internal_error(err.to_string()),
@@ -209,13 +218,29 @@ pub async fn handle_snapshot(
             json!({
                 "threadId": s.thread_id,
                 "sandboxName": s.sandbox_name,
-                "corePort": s.core_port,
-                "sessionId": s.session_id,
+                "corePort": s.core_port.get(),
+                "sessionId": s.session_id(),
                 "parentThreadId": s.parent_thread_id,
-                "desiredState": s.desired_state,
-                "actualState": s.actual_state,
+                "desiredState": s.desired_state.as_str(),
+                "actualState": s.lifecycle.label(),
                 "gpuAttached": s.gpu_attached,
                 "updatedAtMs": s.updated_at_ms
+            })
+        })
+        .collect();
+
+    let safe_loops: Vec<Value> = loops
+        .iter()
+        .map(|l| {
+            json!({
+                "id": l.id,
+                "projectId": l.project_id,
+                "name": l.name,
+                "mode": l.mode,
+                "paused": l.mode.is_paused(),
+                "intervalSecs": l.mode.interval_secs(),
+                "lastRunAtMs": l.last_run_at_ms,
+                "updatedAtMs": l.updated_at_ms
             })
         })
         .collect();
@@ -234,7 +259,7 @@ pub async fn handle_snapshot(
             "projects": projects,
             "threads": threads,
             "sandboxes": safe_sandboxes,
-            "loops": loops
+            "loops": safe_loops
         })),
     )
         .into_response()
@@ -245,9 +270,9 @@ pub async fn handle_thread_events(
     headers: HeaderMap,
     Path(thread_id): Path<String>,
 ) -> Response {
-    if !verify_desktop_auth(&headers, &state.config) {
+    let Some(_principal) = authenticate_desktop(&headers, &state.config) else {
         return unauthorized();
-    }
+    };
     match state.store.list_thread_events(&thread_id).await {
         Ok(events) => (StatusCode::OK, Json(json!({ "ok": true, "events": events }))).into_response(),
         Err(err) => internal_error(err.to_string()),

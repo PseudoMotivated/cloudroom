@@ -79,13 +79,52 @@ pub struct ExecOptions {
     pub user: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecResult {
-    pub exit_code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-    pub timed_out: bool,
+/// Result of executing a command inside an LXC sandbox.
+///
+/// Unrepresentable invalid state: a timed-out command cannot carry an exit code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "lowercase")]
+pub enum ExecOutcome {
+    Exited {
+        exit_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    },
+    TimedOut,
 }
+
+impl ExecOutcome {
+    #[must_use]
+    pub const fn timed_out(&self) -> bool {
+        matches!(self, Self::TimedOut)
+    }
+
+    #[must_use]
+    pub const fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Exited { exit_code, .. } => *exit_code,
+            Self::TimedOut => None,
+        }
+    }
+
+    #[must_use]
+    pub fn stdout(&self) -> &str {
+        match self {
+            Self::Exited { stdout, .. } => stdout,
+            Self::TimedOut => "",
+        }
+    }
+
+    #[must_use]
+    pub fn stderr(&self) -> &str {
+        match self {
+            Self::Exited { stderr, .. } => stderr,
+            Self::TimedOut => "",
+        }
+    }
+}
+
+pub type ExecResult = ExecOutcome;
 
 pub trait SandboxDriver: Send + Sync {
     fn backend(&self) -> LxcBackendKind;
