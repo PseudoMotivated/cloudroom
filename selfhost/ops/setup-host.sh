@@ -15,6 +15,7 @@ CTRL_HOST="0.0.0.0"
 CTRL_PORT="9860"
 BRIDGE_GW="10.244.0.1"
 GUI_PORT="39886"
+TAILNET_PROXY_PORT="39887"
 STDB_URL="http://127.0.0.1:3000"
 STDB_DB="cloudroom"
 SPACETIMEDB_BIN=""
@@ -279,6 +280,21 @@ EOF
     else
       echo "$ENV_DIR/gui.env already exists; keeping existing configuration."
     fi
+
+    if [ ! -f "$ENV_DIR/tailnet-proxy.env" ]; then
+      (
+        umask 077
+        set -C
+        cat > "$ENV_DIR/tailnet-proxy.env" <<EOF
+TAILNET_PROXY_LISTEN_HOST=127.0.0.1
+TAILNET_PROXY_LISTEN_PORT=${TAILNET_PROXY_PORT}
+TAILNET_PROXY_UPSTREAM=http://127.0.0.1:${GUI_PORT}
+TAILNET_PROXY_REQUIRE_TS_USER=1
+EOF
+      )
+      chown root:"$SERVICE_USER" "$ENV_DIR/tailnet-proxy.env"
+      chmod 640 "$ENV_DIR/tailnet-proxy.env"
+    fi
   fi
 fi
 
@@ -332,13 +348,23 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
     chmod 644 /etc/systemd/system/cloudroom-gui.service
+
+    install -d -m 755 /usr/local/lib/cloudroom-selfhost
+    install -m 755 "$REPO_ROOT/selfhost/ops/tailnet-gui-proxy.mjs" /usr/local/lib/cloudroom-selfhost/tailnet-gui-proxy.mjs
+    sed \
+      -e "s|@SERVICE_USER@|${SERVICE_USER}|g" \
+      -e "s|@ENV_DIR@|${ENV_DIR}|g" \
+      -e "s|@NODE_BIN@|${NODE_BIN}|g" \
+      -e "s|@GUI_DATA_DIR@|${GUI_DATA_DIR}|g" \
+      "$REPO_ROOT/selfhost/ops/systemd/cloudroom-tailnet-proxy.service" > /etc/systemd/system/cloudroom-tailnet-proxy.service
+    chmod 644 /etc/systemd/system/cloudroom-tailnet-proxy.service
   fi
 fi
 
 run systemctl daemon-reload
 run systemctl enable --now spacetimedb.service
 run systemctl enable --now cloudroom-control-plane.service
-[ "$INSTALL_GUI" = 1 ] && run systemctl enable --now cloudroom-gui.service
+[ "$INSTALL_GUI" = 1 ] && run systemctl enable --now cloudroom-gui.service cloudroom-tailnet-proxy.service
 
 # 7. Optionally publish the SpacetimeDB control-plane module using a persistent local identity
 #    (never --anonymous, which mints a throwaway identity and causes 403 Forbidden on future updates).
@@ -365,14 +391,14 @@ if [ "$PUBLISH_STDB" = 1 ]; then
   fi
 fi
 
-# 8. Expose GUI only inside Tailnet via tailscale serve (never tailscale funnel).
+# 8. Expose GUI only inside Tailnet via tailscale serve -> caller-proof proxy (never tailscale funnel).
 if [ "$INSTALL_GUI" = 1 ]; then
   if command -v tailscale >/dev/null; then
-    echo "Configuring Tailscale Serve for http://127.0.0.1:${GUI_PORT}..."
-    run tailscale serve --bg "http://127.0.0.1:${GUI_PORT}"
+    echo "Configuring Tailscale Serve for http://127.0.0.1:${TAILNET_PROXY_PORT} (caller-proof proxy -> ${GUI_PORT})..."
+    run tailscale serve --bg "http://127.0.0.1:${TAILNET_PROXY_PORT}"
     [ "$DRY_RUN" = 1 ] || tailscale serve status || true
   else
-    echo "Warning: tailscale CLI not found; install Tailscale and run: tailscale serve --bg http://127.0.0.1:${GUI_PORT}" >&2
+    echo "Warning: tailscale CLI not found; install Tailscale and run: tailscale serve --bg http://127.0.0.1:${TAILNET_PROXY_PORT}" >&2
   fi
 fi
 

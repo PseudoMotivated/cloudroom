@@ -203,3 +203,13 @@ bash selfhost/ops/build-all.sh --with-gui   # also builds headless Linux gui/app
    - Because `cloudroom-sandbox-acl` rejects all RFC1918 + Tailscale CGNAT (`100.64.0.0/10`) destinations, sandboxes cannot reach YunoHost even while both run on the same host.
 6. **Host firewall**:
    - Permit TCP `9860` only on `lo` and `cloudroom-br0`; never expose `3000`, `9860`, or `39886` on WAN.
+
+---
+
+## Permanent Host LXC Deployment (`cloudroom-server`)
+
+On this host, the permanent self-hosted stack runs inside the unprivileged LXD container **`cloudroom-server`** (`boot.autostart=true`, `8GiB` RAM, `4` CPU, `security.nesting=true`, zero host `sudo` or firewall edits). Do not create duplicate server containers.
+
+- Loopback-only inside `cloudroom-server`: SpacetimeDB (`127.0.0.1:3000`), Rust bridge (`127.0.0.1:9860`), Cloudroom GUI + host-daemon (`127.0.0.1:39886` / `39888`), Tailnet caller-proof proxy (`127.0.0.1:39887`), nested LXD (`cloudroom-sandbox` template, `:8443` closed).
+- Remote access: `tailscale serve --bg http://127.0.0.1:39887` (`cloudroom-tailscale-serve.service`, private Tailnet HTTPS only, never `tailscale funnel`).
+- Ephemeral E2E containers: `cr-e2e-server` and `cr-e2e-client` (`boot.autostart=false`, stopped when idle; run `bash selfhost/e2e/run-lxd-blackbox-e2e.sh`).
