@@ -1,4 +1,4 @@
-use crate::AppState;
+use crate::{AgyLoginRun, AppState};
 use crate::auth::{authenticate_desktop, verify_bootstrap_auth};
 use crate::config::{BridgeConfig, random_hex_32};
 use crate::stdb_client::{LoopRecord, SandboxRecord, StateStore, StoreError, now_ms, unix_ms_to_iso8601};
@@ -16,8 +16,12 @@ use http::{HeaderMap, Method, StatusCode};
 use ring::digest::{SHA256, digest};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 use uuid::Uuid;
 
 const MAX_DESKTOP_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -1226,10 +1230,75 @@ async fn handle_codex_accounts(
     ))
 }
 
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn extract_agy_sign_in_url(output: &str) -> Option<String> {
+    let clean = strip_ansi_escapes(output);
+    let mut rest = clean.as_str();
+    while let Some(idx) = rest.find("https://") {
+        let candidate_slice = &rest[idx..];
+        let end = candidate_slice
+            .find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"' || c == '\'')
+            .unwrap_or(candidate_slice.len());
+        let url = &candidate_slice[..end];
+        if let Ok(parsed) = reqwest::Url::parse(url)
+            && matches!(
+                parsed.host_str(),
+                Some("accounts.google.com") | Some("antigravity.google")
+            )
+            && end < candidate_slice.len()
+        {
+            return Some(url.to_owned());
+        }
+        rest = &candidate_slice[8..];
+    }
+    None
+}
+
+async fn cleanup_agy_run(mut run: AgyLoginRun) {
+    drop(run.stdin.take());
+    let _ = run.child.kill().await;
+    let _ = tokio::fs::remove_dir_all(&run.home_dir).await;
+}
+
 async fn handle_antigravity(
-    store: &dyn StateStore,
+    state: &AppState,
     body: &Map<String, Value>,
 ) -> Result<(StatusCode, Value), String> {
+    let store = state.store.as_ref();
     let action = body
         .get("action")
         .and_then(Value::as_str)
@@ -1240,6 +1309,7 @@ async fn handle_antigravity(
             if let Some(saved) = logins.get("antigravity") {
                 let email = saved
                     .get("email")
+                    .or_else(|| saved.get("oauth").and_then(|o| o.get("id_token_email")))
                     .or_else(|| saved.get("oauth").and_then(|o| o.get("email")))
                     .and_then(Value::as_str);
                 let catalog = saved.get("catalog").and_then(Value::as_str);
@@ -1264,12 +1334,239 @@ async fn handle_antigravity(
                 ))
             }
         }
+        "begin" => {
+            // Reap stale sign-in attempts older than 10 minutes
+            {
+                let mut map = state.agy_logins.lock().await;
+                let stale: Vec<String> = map
+                    .iter()
+                    .filter(|(_, run)| run.started_at.elapsed() > Duration::from_secs(600))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in stale {
+                    if let Some(run) = map.remove(&k) {
+                        tokio::spawn(cleanup_agy_run(run));
+                    }
+                }
+            }
+
+            let agy_bin = ["/usr/local/bin/agy", "/home/cloudroom/.local/bin/agy"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .ok_or_else(|| "Antigravity CLI (agy) is not installed on this server.".to_owned())?;
+
+            let ticket = Uuid::new_v4().to_string();
+            let home_dir = PathBuf::from(format!("/tmp/cloudroom-agy-login-{ticket}"));
+            tokio::fs::create_dir_all(&home_dir)
+                .await
+                .map_err(|e| format!("failed to create agy login temp dir: {e}"))?;
+
+            // Exact upstream mechanism from cloudroom/gui/plugins/accounts/src/antigravity.ts:
+            // runs official `agy acp --login --disable-telemetry` inside a PTY via `script`.
+            let script_cmd = "cat | /usr/bin/script -q -c 'stty cols 4000 2>/dev/null; exec \"$AGY_BIN\" acp --login --disable-telemetry' /dev/null";
+            let mut cmd = Command::new("/bin/sh");
+            #[cfg(unix)]
+            cmd.process_group(0);
+            let mut child = cmd
+                .arg("-c")
+                .arg(script_cmd)
+                .env("HOME", &home_dir)
+                .env("AGY_BIN", agy_bin)
+                .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("Could not start Antigravity CLI: {e}"))?;
+
+            let stdin = child.stdin.take();
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "Missing agy stdout pipe".to_owned())?;
+
+            let mut acc = String::new();
+            let mut buf = [0u8; 4096];
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut found_url: Option<String> = None;
+
+            while Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(remaining, stdout.read(&mut buf)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if acc.len() > 32_768 {
+                            let trim = acc.len() - 32_768;
+                            acc.drain(..trim);
+                        }
+                        if let Some(url) = extract_agy_sign_in_url(&acc) {
+                            found_url = Some(url);
+                            break;
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+
+            // Keep draining stdout in the background so agy never blocks on a full pipe.
+            tokio::spawn(async move {
+                let mut drain = [0u8; 2048];
+                while let Ok(n) = stdout.read(&mut drain).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+
+            let Some(url) = found_url else {
+                cleanup_agy_run(AgyLoginRun {
+                    child,
+                    stdin,
+                    home_dir,
+                    started_at: Instant::now(),
+                })
+                .await;
+                return Ok((
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "error": "Antigravity did not show its Google sign-in link. Try again." }),
+                ));
+            };
+
+            state.agy_logins.lock().await.insert(
+                ticket.clone(),
+                AgyLoginRun {
+                    child,
+                    stdin,
+                    home_dir,
+                    started_at: Instant::now(),
+                },
+            );
+
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "ticket": ticket,
+                    "url": url,
+                }),
+            ))
+        }
+        "complete" => {
+            let Some(ticket) = non_empty_str(body.get("ticket")) else {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Missing sign-in ticket. Start sign-in again." }),
+                ));
+            };
+            let Some(code) = non_empty_str(body.get("code")) else {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "Paste the code Google showed." }),
+                ));
+            };
+            let run_opt = state.agy_logins.lock().await.remove(&ticket);
+            let Some(mut run) = run_opt else {
+                return Ok((
+                    StatusCode::GONE,
+                    json!({ "error": "This sign-in expired. Start sign-in again." }),
+                ));
+            };
+
+            if let Some(mut stdin) = run.stdin.take() {
+                let line = format!("{}\n", code.trim());
+                let _ = stdin.write_all(line.as_bytes()).await;
+                let _ = stdin.flush().await;
+            }
+
+            let token_path = run
+                .home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token");
+
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut token_raw: Option<String> = None;
+            while Instant::now() < deadline {
+                if let Ok(text) = tokio::fs::read_to_string(&token_path).await
+                    && !text.trim().is_empty()
+                {
+                    token_raw = Some(text);
+                    break;
+                }
+                if let Ok(Some(_)) = run.child.try_wait() {
+                    if let Ok(text) = tokio::fs::read_to_string(&token_path).await
+                        && !text.trim().is_empty()
+                    {
+                        token_raw = Some(text);
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+
+            cleanup_agy_run(run).await;
+
+            let Some(raw) = token_raw else {
+                return Ok((
+                    StatusCode::OK,
+                    json!({
+                        "connected": false,
+                        "restart": true,
+                    }),
+                ));
+            };
+
+            let oauth: Value = serde_json::from_str(&raw).map_err(|_| {
+                "Antigravity wrote an unreadable token file. Start sign-in again.".to_owned()
+            })?;
+            let email = oauth
+                .get("id_token_email")
+                .or_else(|| oauth.get("email"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let payload = json!({
+                "oauth": oauth,
+                "email": email,
+                "catalog": Value::Null,
+            });
+            store
+                .set_login("antigravity", &payload.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // Also push the fresh token into any already-running Cloud LXD sandboxes
+            if let Ok(sandboxes) = store.list_sandboxes().await {
+                for sbx in sandboxes {
+                    if sbx.desired_state == DesiredSandboxState::Running
+                        && safe_status(state, &sbx.sandbox_name).await == SandboxState::Running
+                    {
+                        inject_saved_logins(state, &sbx.sandbox_name).await;
+                    }
+                }
+            }
+
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "connected": true,
+                    "email": email,
+                    "catalog": Value::Null,
+                    "restart": false,
+                }),
+            ))
+        }
         "sync" => {
             let Some(oauth) = body.get("oauth") else {
                 return Ok((StatusCode::BAD_REQUEST, json!({ "error": "Missing oauth payload." })));
             };
             let catalog = body.get("catalog").and_then(Value::as_str);
-            let email = oauth.get("email").and_then(Value::as_str);
+            let email = oauth
+                .get("id_token_email")
+                .or_else(|| oauth.get("email"))
+                .and_then(Value::as_str);
             let payload = json!({ "oauth": oauth, "catalog": catalog, "email": email });
             store
                 .set_login("antigravity", &payload.to_string())
@@ -1303,7 +1600,14 @@ async fn handle_antigravity(
                 }),
             ))
         }
-        "cancel" => Ok((StatusCode::OK, json!({ "cancelled": true }))),
+        "cancel" => {
+            if let Some(ticket) = non_empty_str(body.get("ticket"))
+                && let Some(run) = state.agy_logins.lock().await.remove(&ticket)
+            {
+                tokio::spawn(cleanup_agy_run(run));
+            }
+            Ok((StatusCode::OK, json!({ "cancelled": true })))
+        }
         "disconnect" => {
             let _ = store.delete_login("antigravity").await;
             Ok((
@@ -2111,7 +2415,7 @@ pub async fn handle_desktop_route(
             .await
             .map(|v| (StatusCode::OK, v)),
         "codex-accounts" => handle_codex_accounts(state.store.as_ref(), &payload).await,
-        "antigravity" => handle_antigravity(state.store.as_ref(), &payload).await,
+        "antigravity" => handle_antigravity(&state, &payload).await,
         "logins" => handle_logins(state.store.as_ref(), &payload).await,
         "environment" => handle_environment(state.store.as_ref(), &payload)
             .await

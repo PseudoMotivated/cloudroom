@@ -16,8 +16,16 @@ use cloudroom_lxc_driver::SandboxDriver;
 use http::StatusCode;
 use serde_json::{Map, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub struct AgyLoginRun {
+    pub child: tokio::process::Child,
+    pub stdin: Option<tokio::process::ChildStdin>,
+    pub home_dir: PathBuf,
+    pub started_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +35,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub started_at: Instant,
     pub wake_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub agy_logins: Arc<tokio::sync::Mutex<HashMap<String, AgyLoginRun>>>,
     pub relay_timeout: Duration,
     pub wake_retry_count: usize,
     pub wake_retry_delay: Duration,
@@ -49,6 +58,7 @@ impl AppState {
             http,
             started_at: Instant::now(),
             wake_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            agy_logins: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             relay_timeout: Duration::from_secs(30),
             wake_retry_count: 20,
             wake_retry_delay: Duration::from_millis(300),
