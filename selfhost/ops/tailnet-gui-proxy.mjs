@@ -326,5 +326,7 @@ server.listen(LISTEN_PORT, LISTEN_HOST, () => {
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
     server.close(() => process.exit(0));
+    server.closeAllConnections?.();
+    setTimeout(() => process.exit(0), 500).unref();
   });
 }
