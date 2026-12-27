@@ -131,9 +131,9 @@ impl DesiredSandboxState {
 
     pub fn to_sats_json(self) -> Value {
         match self {
-            Self::Running => json!({ "Running": [] }),
-            Self::Stopped => json!({ "Stopped": [] }),
-            Self::Archived => json!({ "Archived": [] }),
+            Self::Running => json!({ "running": [] }),
+            Self::Stopped => json!({ "stopped": [] }),
+            Self::Archived => json!({ "archived": [] }),
         }
     }
 
@@ -150,13 +150,13 @@ impl DesiredSandboxState {
             };
         }
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("Running") {
+            if obj.contains_key("running") || obj.contains_key("Running") {
                 return Ok(Self::Running);
             }
-            if obj.contains_key("Stopped") {
+            if obj.contains_key("stopped") || obj.contains_key("Stopped") {
                 return Ok(Self::Stopped);
             }
-            if obj.contains_key("Archived") {
+            if obj.contains_key("archived") || obj.contains_key("Archived") {
                 return Ok(Self::Archived);
             }
         }
@@ -219,29 +219,29 @@ impl SandboxLifecycle {
 
     pub fn to_sats_json(&self) -> Value {
         match self {
-            Self::Provisioning => json!({ "Provisioning": [] }),
-            Self::Running(session_id) => json!({ "Running": sats_opt(session_id.as_deref()) }),
-            Self::Stopped(session_id) => json!({ "Stopped": sats_opt(session_id.as_deref()) }),
-            Self::Missing => json!({ "Missing": [] }),
+            Self::Provisioning => json!({ "provisioning": [] }),
+            Self::Running(session_id) => json!({ "running": sats_opt(session_id.as_deref()) }),
+            Self::Stopped(session_id) => json!({ "stopped": sats_opt(session_id.as_deref()) }),
+            Self::Missing => json!({ "missing": [] }),
         }
     }
 
     pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("Provisioning") {
+            if obj.contains_key("provisioning") || obj.contains_key("Provisioning") {
                 return Ok(Self::Provisioning);
             }
-            if obj.contains_key("Missing") {
+            if obj.contains_key("missing") || obj.contains_key("Missing") {
                 return Ok(Self::Missing);
             }
-            if let Some(inner) = obj.get("Running") {
+            if let Some(inner) = obj.get("running").or_else(|| obj.get("Running")) {
                 return Ok(Self::Running(
                     parse_sats_opt(inner)
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
                 ));
             }
-            if let Some(inner) = obj.get("Stopped") {
+            if let Some(inner) = obj.get("stopped").or_else(|| obj.get("Stopped")) {
                 return Ok(Self::Stopped(
                     parse_sats_opt(inner)
                         .and_then(Value::as_str)
@@ -317,15 +317,15 @@ impl RelayAction {
 
     pub fn to_sats_json(self) -> Value {
         match self {
-            Self::Tell => json!({ "Tell": [] }),
-            Self::Report => json!({ "Report": [] }),
-            Self::Stop => json!({ "Stop": [] }),
-            Self::Compact => json!({ "Compact": [] }),
-            Self::QueueList => json!({ "QueueList": [] }),
-            Self::QueueDelete => json!({ "QueueDelete": [] }),
-            Self::QueueClear => json!({ "QueueClear": [] }),
-            Self::Archive => json!({ "Archive": [] }),
-            Self::Pin => json!({ "Pin": [] }),
+            Self::Tell => json!({ "tell": [] }),
+            Self::Report => json!({ "report": [] }),
+            Self::Stop => json!({ "stop": [] }),
+            Self::Compact => json!({ "compact": [] }),
+            Self::QueueList => json!({ "queueList": [] }),
+            Self::QueueDelete => json!({ "queueDelete": [] }),
+            Self::QueueClear => json!({ "queueClear": [] }),
+            Self::Archive => json!({ "archive": [] }),
+            Self::Pin => json!({ "pin": [] }),
         }
     }
 
@@ -334,18 +334,18 @@ impl RelayAction {
             return Self::parse(&s.to_ascii_lowercase());
         }
         if let Some(obj) = v.as_object() {
-            for (k, variant) in [
-                ("Tell", Self::Tell),
-                ("Report", Self::Report),
-                ("Stop", Self::Stop),
-                ("Compact", Self::Compact),
-                ("QueueList", Self::QueueList),
-                ("QueueDelete", Self::QueueDelete),
-                ("QueueClear", Self::QueueClear),
-                ("Archive", Self::Archive),
-                ("Pin", Self::Pin),
+            for (k, alt, variant) in [
+                ("tell", "Tell", Self::Tell),
+                ("report", "Report", Self::Report),
+                ("stop", "Stop", Self::Stop),
+                ("compact", "Compact", Self::Compact),
+                ("queueList", "QueueList", Self::QueueList),
+                ("queueDelete", "QueueDelete", Self::QueueDelete),
+                ("queueClear", "QueueClear", Self::QueueClear),
+                ("archive", "Archive", Self::Archive),
+                ("pin", "Pin", Self::Pin),
             ] {
-                if obj.contains_key(k) {
+                if obj.contains_key(k) || obj.contains_key(alt) {
                     return Ok(variant);
                 }
             }
@@ -407,25 +407,25 @@ impl RelayDeliveryState {
 
     pub fn to_sats_json(&self) -> Value {
         match self {
-            Self::Pending => json!({ "Pending": [] }),
-            Self::Delivered => json!({ "Delivered": [] }),
-            Self::Failed(reason) => json!({ "Failed": reason }),
-            Self::TargetGone(reason) => json!({ "TargetGone": reason }),
+            Self::Pending => json!({ "pending": [] }),
+            Self::Delivered => json!({ "delivered": [] }),
+            Self::Failed(reason) => json!({ "failed": reason }),
+            Self::TargetGone(reason) => json!({ "targetGone": reason }),
         }
     }
 
     pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("Pending") {
+            if obj.contains_key("pending") || obj.contains_key("Pending") {
                 return Ok(Self::Pending);
             }
-            if obj.contains_key("Delivered") {
+            if obj.contains_key("delivered") || obj.contains_key("Delivered") {
                 return Ok(Self::Delivered);
             }
-            if let Some(inner) = obj.get("Failed") {
+            if let Some(inner) = obj.get("failed").or_else(|| obj.get("Failed")) {
                 return Ok(Self::Failed(extract_sats_field_str(inner, "reason").unwrap_or_default()));
             }
-            if let Some(inner) = obj.get("TargetGone") {
+            if let Some(inner) = obj.get("targetGone").or_else(|| obj.get("TargetGone")) {
                 return Ok(Self::TargetGone(
                     extract_sats_field_str(inner, "reason").unwrap_or_default(),
                 ));
@@ -500,22 +500,22 @@ impl LoopMode {
 
     pub fn to_sats_json(self) -> Value {
         match self {
-            Self::Active(secs) => json!({ "Active": secs }),
-            Self::Paused(secs) => json!({ "Paused": secs }),
-            Self::ManualOnly => json!({ "ManualOnly": [] }),
+            Self::Active(secs) => json!({ "active": secs }),
+            Self::Paused(secs) => json!({ "paused": secs }),
+            Self::ManualOnly => json!({ "manualOnly": [] }),
         }
     }
 
     pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("ManualOnly") {
+            if obj.contains_key("manualOnly") || obj.contains_key("ManualOnly") {
                 return Ok(Self::ManualOnly);
             }
-            if let Some(inner) = obj.get("Active") {
+            if let Some(inner) = obj.get("active").or_else(|| obj.get("Active")) {
                 let n = extract_sats_field_u64(inner, "interval_secs").unwrap_or(0);
                 return Self::Active(n).validate();
             }
-            if let Some(inner) = obj.get("Paused") {
+            if let Some(inner) = obj.get("paused").or_else(|| obj.get("Paused")) {
                 let n = extract_sats_field_u64(inner, "interval_secs").unwrap_or(0);
                 return Self::Paused(n).validate();
             }
@@ -596,41 +596,41 @@ impl LoopRunState {
 
     pub fn to_sats_json(&self) -> Value {
         match self {
-            Self::Pending => json!({ "Pending": [] }),
+            Self::Pending => json!({ "pending": [] }),
             Self::Dispatched(info) => json!({
-                "Dispatched": {
+                "dispatched": {
                     "request_id": info.request_id,
                     "woke_sandbox": info.woke_sandbox
                 }
             }),
-            Self::Done(result_json) => json!({ "Done": result_json }),
-            Self::Skipped(reason) => json!({ "Skipped": reason }),
-            Self::Failed(error) => json!({ "Failed": error }),
+            Self::Done(result_json) => json!({ "done": result_json }),
+            Self::Skipped(reason) => json!({ "skipped": reason }),
+            Self::Failed(error) => json!({ "failed": error }),
         }
     }
 
     pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("Pending") {
+            if obj.contains_key("pending") || obj.contains_key("Pending") {
                 return Ok(Self::Pending);
             }
-            if let Some(inner) = obj.get("Dispatched") {
+            if let Some(inner) = obj.get("dispatched").or_else(|| obj.get("Dispatched")) {
                 return Ok(Self::Dispatched(DispatchedLoopRun {
                     request_id: extract_sats_field_str(inner, "request_id").unwrap_or_default(),
                     woke_sandbox: extract_sats_field_bool(inner, "woke_sandbox").unwrap_or(false),
                 }));
             }
-            if let Some(inner) = obj.get("Done") {
+            if let Some(inner) = obj.get("done").or_else(|| obj.get("Done")) {
                 return Ok(Self::Done(
                     extract_sats_field_str(inner, "result_json").unwrap_or_default(),
                 ));
             }
-            if let Some(inner) = obj.get("Skipped") {
+            if let Some(inner) = obj.get("skipped").or_else(|| obj.get("Skipped")) {
                 return Ok(Self::Skipped(
                     extract_sats_field_str(inner, "reason").unwrap_or_default(),
                 ));
             }
-            if let Some(inner) = obj.get("Failed") {
+            if let Some(inner) = obj.get("failed").or_else(|| obj.get("Failed")) {
                 return Ok(Self::Failed(
                     extract_sats_field_str(inner, "error").unwrap_or_default(),
                 ));
@@ -706,14 +706,14 @@ impl ThreadLifecycleState {
 
     pub fn to_sats_json(self) -> Value {
         match self {
-            Self::Pending => json!({ "Pending": [] }),
-            Self::Starting => json!({ "Starting": [] }),
-            Self::Active => json!({ "Active": [] }),
-            Self::Idle => json!({ "Idle": [] }),
-            Self::Stopping => json!({ "Stopping": [] }),
-            Self::Error => json!({ "Error": [] }),
-            Self::Archived => json!({ "Archived": [] }),
-            Self::Deleted => json!({ "Deleted": [] }),
+            Self::Pending => json!({ "pending": [] }),
+            Self::Starting => json!({ "starting": [] }),
+            Self::Active => json!({ "active": [] }),
+            Self::Idle => json!({ "idle": [] }),
+            Self::Stopping => json!({ "stopping": [] }),
+            Self::Error => json!({ "error": [] }),
+            Self::Archived => json!({ "archived": [] }),
+            Self::Deleted => json!({ "deleted": [] }),
         }
     }
 
@@ -722,17 +722,17 @@ impl ThreadLifecycleState {
             return Self::parse(s);
         }
         if let Some(obj) = v.as_object() {
-            for (k, variant) in [
-                ("Pending", Self::Pending),
-                ("Starting", Self::Starting),
-                ("Active", Self::Active),
-                ("Idle", Self::Idle),
-                ("Stopping", Self::Stopping),
-                ("Error", Self::Error),
-                ("Archived", Self::Archived),
-                ("Deleted", Self::Deleted),
+            for (k, alt, variant) in [
+                ("pending", "Pending", Self::Pending),
+                ("starting", "Starting", Self::Starting),
+                ("active", "Active", Self::Active),
+                ("idle", "Idle", Self::Idle),
+                ("stopping", "Stopping", Self::Stopping),
+                ("error", "Error", Self::Error),
+                ("archived", "Archived", Self::Archived),
+                ("deleted", "Deleted", Self::Deleted),
             ] {
-                if obj.contains_key(k) {
+                if obj.contains_key(k) || obj.contains_key(alt) {
                     return Ok(variant);
                 }
             }
@@ -926,37 +926,37 @@ impl EnvironmentLifecycle {
 
     pub fn to_sats_json(&self) -> Value {
         match self {
-            Self::Provisioning => json!({ "Provisioning": [] }),
-            Self::Ready(path) => json!({ "Ready": path }),
-            Self::Parked(path) => json!({ "Parked": path }),
-            Self::TearingDown => json!({ "TearingDown": [] }),
-            Self::Failed(reason) => json!({ "Failed": reason }),
-            Self::Removed => json!({ "Removed": [] }),
+            Self::Provisioning => json!({ "provisioning": [] }),
+            Self::Ready(path) => json!({ "ready": path }),
+            Self::Parked(path) => json!({ "parked": path }),
+            Self::TearingDown => json!({ "tearingDown": [] }),
+            Self::Failed(reason) => json!({ "failed": reason }),
+            Self::Removed => json!({ "removed": [] }),
         }
     }
 
     pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("Provisioning") {
+            if obj.contains_key("provisioning") || obj.contains_key("Provisioning") {
                 return Ok(Self::Provisioning);
             }
-            if obj.contains_key("TearingDown") {
+            if obj.contains_key("tearingDown") || obj.contains_key("TearingDown") {
                 return Ok(Self::TearingDown);
             }
-            if obj.contains_key("Removed") {
+            if obj.contains_key("removed") || obj.contains_key("Removed") {
                 return Ok(Self::Removed);
             }
-            if let Some(inner) = obj.get("Ready") {
+            if let Some(inner) = obj.get("ready").or_else(|| obj.get("Ready")) {
                 let s = Self::Ready(extract_sats_field_str(inner, "path").unwrap_or_default());
                 s.validate()?;
                 return Ok(s);
             }
-            if let Some(inner) = obj.get("Parked") {
+            if let Some(inner) = obj.get("parked").or_else(|| obj.get("Parked")) {
                 let s = Self::Parked(extract_sats_field_str(inner, "path").unwrap_or_default());
                 s.validate()?;
                 return Ok(s);
             }
-            if let Some(inner) = obj.get("Failed") {
+            if let Some(inner) = obj.get("failed").or_else(|| obj.get("Failed")) {
                 let s = Self::Failed(extract_sats_field_str(inner, "reason").unwrap_or_default());
                 s.validate()?;
                 return Ok(s);
@@ -1035,32 +1035,32 @@ impl QueuedMessageState {
 
     pub fn to_sats_json(&self) -> Value {
         match self {
-            Self::Waiting(reason) => json!({ "Waiting": sats_opt(reason.as_deref()) }),
+            Self::Waiting(reason) => json!({ "waiting": sats_opt(reason.as_deref()) }),
             Self::Claimed(c) => json!({
-                "Claimed": {
+                "claimed": {
                     "claim_token": c.claim_token,
                     "claimed_at_ms": c.claimed_at_ms
                 }
             }),
-            Self::Dispatched => json!({ "Dispatched": [] }),
-            Self::Cancelled(reason) => json!({ "Cancelled": reason }),
-            Self::Failed(reason) => json!({ "Failed": reason }),
+            Self::Dispatched => json!({ "dispatched": [] }),
+            Self::Cancelled(reason) => json!({ "cancelled": reason }),
+            Self::Failed(reason) => json!({ "failed": reason }),
         }
     }
 
     pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("Dispatched") {
+            if obj.contains_key("dispatched") || obj.contains_key("Dispatched") {
                 return Ok(Self::Dispatched);
             }
-            if let Some(inner) = obj.get("Waiting") {
+            if let Some(inner) = obj.get("waiting").or_else(|| obj.get("Waiting")) {
                 return Ok(Self::Waiting(
                     parse_sats_opt(inner)
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
                 ));
             }
-            if let Some(inner) = obj.get("Claimed") {
+            if let Some(inner) = obj.get("claimed").or_else(|| obj.get("Claimed")) {
                 let claim_token = extract_sats_field_str(inner, "claim_token").unwrap_or_default();
                 let claimed_at_ms = extract_sats_field_i64(inner, "claimed_at_ms").unwrap_or(0);
                 let s = Self::Claimed(ClaimedMessage {
@@ -1070,12 +1070,12 @@ impl QueuedMessageState {
                 s.validate()?;
                 return Ok(s);
             }
-            if let Some(inner) = obj.get("Cancelled") {
+            if let Some(inner) = obj.get("cancelled").or_else(|| obj.get("Cancelled")) {
                 let s = Self::Cancelled(extract_sats_field_str(inner, "reason").unwrap_or_default());
                 s.validate()?;
                 return Ok(s);
             }
-            if let Some(inner) = obj.get("Failed") {
+            if let Some(inner) = obj.get("failed").or_else(|| obj.get("Failed")) {
                 let s = Self::Failed(extract_sats_field_str(inner, "reason").unwrap_or_default());
                 s.validate()?;
                 return Ok(s);
@@ -1169,27 +1169,27 @@ impl InteractionState {
 
     pub fn to_sats_json(&self) -> Value {
         match self {
-            Self::Pending => json!({ "Pending": [] }),
-            Self::Resolved(res) => json!({ "Resolved": res }),
-            Self::Expired => json!({ "Expired": [] }),
-            Self::Cancelled(reason) => json!({ "Cancelled": reason }),
+            Self::Pending => json!({ "pending": [] }),
+            Self::Resolved(res) => json!({ "resolved": res }),
+            Self::Expired => json!({ "expired": [] }),
+            Self::Cancelled(reason) => json!({ "cancelled": reason }),
         }
     }
 
     pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("Pending") {
+            if obj.contains_key("pending") || obj.contains_key("Pending") {
                 return Ok(Self::Pending);
             }
-            if obj.contains_key("Expired") {
+            if obj.contains_key("expired") || obj.contains_key("Expired") {
                 return Ok(Self::Expired);
             }
-            if let Some(inner) = obj.get("Resolved") {
+            if let Some(inner) = obj.get("resolved").or_else(|| obj.get("Resolved")) {
                 let s = Self::Resolved(extract_sats_field_str(inner, "resolution").unwrap_or_default());
                 s.validate()?;
                 return Ok(s);
             }
-            if let Some(inner) = obj.get("Cancelled") {
+            if let Some(inner) = obj.get("cancelled").or_else(|| obj.get("Cancelled")) {
                 let s = Self::Cancelled(extract_sats_field_str(inner, "reason").unwrap_or_default());
                 s.validate()?;
                 return Ok(s);
@@ -1281,24 +1281,24 @@ impl CloudCommandKind {
 
     pub fn to_sats_json(self) -> Value {
         let name = match self {
-            Self::Prompt => "Prompt",
-            Self::Stop => "Stop",
-            Self::Resume => "Resume",
-            Self::Sleep => "Sleep",
-            Self::Edit => "Edit",
-            Self::Cancel => "Cancel",
-            Self::Reorder => "Reorder",
-            Self::Steer => "Steer",
-            Self::Compact => "Compact",
-            Self::Clear => "Clear",
-            Self::Goal => "Goal",
-            Self::Rewind => "Rewind",
-            Self::Attach => "Attach",
-            Self::Title => "Title",
-            Self::Teleport => "Teleport",
-            Self::SideChat => "SideChat",
-            Self::Model => "Model",
-            Self::UnarchiveSession => "UnarchiveSession",
+            Self::Prompt => "prompt",
+            Self::Stop => "stop",
+            Self::Resume => "resume",
+            Self::Sleep => "sleep",
+            Self::Edit => "edit",
+            Self::Cancel => "cancel",
+            Self::Reorder => "reorder",
+            Self::Steer => "steer",
+            Self::Compact => "compact",
+            Self::Clear => "clear",
+            Self::Goal => "goal",
+            Self::Rewind => "rewind",
+            Self::Attach => "attach",
+            Self::Title => "title",
+            Self::Teleport => "teleport",
+            Self::SideChat => "sideChat",
+            Self::Model => "model",
+            Self::UnarchiveSession => "unarchiveSession",
         };
         json!({ name: [] })
     }
@@ -1308,27 +1308,27 @@ impl CloudCommandKind {
             return Self::parse(s);
         }
         if let Some(obj) = v.as_object() {
-            for (k, variant) in [
-                ("Prompt", Self::Prompt),
-                ("Stop", Self::Stop),
-                ("Resume", Self::Resume),
-                ("Sleep", Self::Sleep),
-                ("Edit", Self::Edit),
-                ("Cancel", Self::Cancel),
-                ("Reorder", Self::Reorder),
-                ("Steer", Self::Steer),
-                ("Compact", Self::Compact),
-                ("Clear", Self::Clear),
-                ("Goal", Self::Goal),
-                ("Rewind", Self::Rewind),
-                ("Attach", Self::Attach),
-                ("Title", Self::Title),
-                ("Teleport", Self::Teleport),
-                ("SideChat", Self::SideChat),
-                ("Model", Self::Model),
-                ("UnarchiveSession", Self::UnarchiveSession),
+            for (k, alt, variant) in [
+                ("prompt", "Prompt", Self::Prompt),
+                ("stop", "Stop", Self::Stop),
+                ("resume", "Resume", Self::Resume),
+                ("sleep", "Sleep", Self::Sleep),
+                ("edit", "Edit", Self::Edit),
+                ("cancel", "Cancel", Self::Cancel),
+                ("reorder", "Reorder", Self::Reorder),
+                ("steer", "Steer", Self::Steer),
+                ("compact", "Compact", Self::Compact),
+                ("clear", "Clear", Self::Clear),
+                ("goal", "Goal", Self::Goal),
+                ("rewind", "Rewind", Self::Rewind),
+                ("attach", "Attach", Self::Attach),
+                ("title", "Title", Self::Title),
+                ("teleport", "Teleport", Self::Teleport),
+                ("sideChat", "SideChat", Self::SideChat),
+                ("model", "Model", Self::Model),
+                ("unarchiveSession", "UnarchiveSession", Self::UnarchiveSession),
             ] {
-                if obj.contains_key(k) {
+                if obj.contains_key(k) || obj.contains_key(alt) {
                     return Ok(variant);
                 }
             }
@@ -1418,29 +1418,29 @@ impl CloudCommandState {
 
     pub fn to_sats_json(&self) -> Value {
         match self {
-            Self::Sending => json!({ "Sending": [] }),
-            Self::Accepted => json!({ "Accepted": [] }),
-            Self::Applied => json!({ "Applied": [] }),
-            Self::Failed(reason) => json!({ "Failed": reason }),
-            Self::Cancelled => json!({ "Cancelled": [] }),
+            Self::Sending => json!({ "sending": [] }),
+            Self::Accepted => json!({ "accepted": [] }),
+            Self::Applied => json!({ "applied": [] }),
+            Self::Failed(reason) => json!({ "failed": reason }),
+            Self::Cancelled => json!({ "cancelled": [] }),
         }
     }
 
     pub fn from_sats_json(v: &Value) -> Result<Self, StateError> {
         if let Some(obj) = v.as_object() {
-            if obj.contains_key("Sending") {
+            if obj.contains_key("sending") || obj.contains_key("Sending") {
                 return Ok(Self::Sending);
             }
-            if obj.contains_key("Accepted") {
+            if obj.contains_key("accepted") || obj.contains_key("Accepted") {
                 return Ok(Self::Accepted);
             }
-            if obj.contains_key("Applied") {
+            if obj.contains_key("applied") || obj.contains_key("Applied") {
                 return Ok(Self::Applied);
             }
-            if obj.contains_key("Cancelled") {
+            if obj.contains_key("cancelled") || obj.contains_key("Cancelled") {
                 return Ok(Self::Cancelled);
             }
-            if let Some(inner) = obj.get("Failed") {
+            if let Some(inner) = obj.get("failed").or_else(|| obj.get("Failed")) {
                 let s = Self::Failed(extract_sats_field_str(inner, "reason").unwrap_or_default());
                 s.validate()?;
                 return Ok(s);
@@ -1467,6 +1467,11 @@ pub fn sats_opt<T: Serialize>(value: Option<T>) -> Value {
 pub fn parse_sats_opt(value: &Value) -> Option<&Value> {
     match value {
         Value::Null => None,
+        Value::Array(pair) if pair.len() == 2 => match pair[0].as_u64() {
+            Some(0) => Some(&pair[1]),
+            Some(1) => None,
+            _ => Some(value),
+        },
         Value::Object(map) => {
             if let Some(inner) = map.get("some") {
                 Some(inner)

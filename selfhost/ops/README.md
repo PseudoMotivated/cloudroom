@@ -1,6 +1,6 @@
-# Self-Hosted Cloudroom on OverkillMcGee (Zero Docker, SpacetimeDB + Rust Bridge + Incus)
+# Self-Hosted Cloudroom on OverkillMcGee (Zero Docker, SpacetimeDB + Rust Bridge + LXD)
 
-Runbook for rebuilding a fresh Ubuntu 24.04 host with **SpacetimeDB**, the pure-Rust **`cloudroom-stdb-bridge`** control plane, **Incus** (preferred over LXD), **Tailscale**, and internal **YunoHost** coexistence.
+Runbook for rebuilding a fresh Ubuntu 24.04 host with **SpacetimeDB**, the pure-Rust **`cloudroom-stdb-bridge`** control plane, **LXD** (Unix socket only), **Tailscale**, and internal **YunoHost** coexistence.
 
 ## Architecture Overview
 
@@ -9,9 +9,9 @@ Tailnet (HTTPS via tailscale serve)
   └── cloudroom-gui.service (127.0.0.1:39886, optional Node.js UI server)
         └── cloudroom-control-plane.service (/usr/local/bin/cloudroom-stdb-bridge, pure Rust)
               ├── SpacetimeDB (127.0.0.1:3000, db=cloudroom, loopback only)
-              ├── Incus/LXD Unix socket (core.https_address unset, :8443 closed)
+              ├── LXD Unix socket (core.https_address unset, :8443 closed)
               └── Sandboxes on cloudroom-br0 (10.244.0.1/24, ACL-isolated)
-                    └── Core callbacks -> http://10.244.0.1:9860/api/core
+                    └── Core callbacks -> http://127.0.0.1:9860/api/core (via LXD bind=instance proxy)
 ```
 
 **No Docker. No Node.js required for the control plane.**
@@ -29,9 +29,9 @@ Tailnet (HTTPS via tailscale serve)
 
 ## Prerequisites (Fresh Ubuntu 24.04 Host)
 
-1. Install **Incus** (or LXD), **Tailscale**, **SpacetimeDB CLI**, and `python3` (plus **Node.js 24** only if hosting `cloudroom-gui.service` on this box):
-   - `sudo incus admin init` (choose a local `dir`, `zfs`, or `btrfs` storage pool; do **not** enable network/clustering listen addresses).
-   - Confirm `sudo incus config get core.https_address` is empty.
+1. Install **LXD**, **Tailscale**, **SpacetimeDB CLI**, and `python3` (plus **Node.js 24** only if hosting `cloudroom-gui.service` on this box):
+   - `sudo lxd init --minimal` (choose a local `dir`, `zfs`, or `btrfs` storage pool; do **not** enable network/clustering listen addresses).
+   - Confirm `lxc config get core.https_address` is empty.
    - Install SpacetimeDB: `curl -sSf https://install.spacetimedb.com | sh`
 2. Join Tailscale and enable MagicDNS + HTTPS certificates in the Tailscale admin console:
    - `sudo tailscale up`
@@ -117,9 +117,13 @@ What it configures:
 - Installs and enables `spacetimedb.service`, `cloudroom-control-plane.service`, and (if Node.js is present) `cloudroom-gui.service`.
 - Runs `tailscale serve --bg http://127.0.0.1:39886` (never `tailscale funnel`).
 
-To publish or update the SpacetimeDB module manually:
+To publish or update the SpacetimeDB module manually (mint a persistent local identity once so updates never hit 403):
 ```bash
-spacetime publish --server http://127.0.0.1:3000 cloudroom --project-path /opt/cloudroom/selfhost/stdb-module
+# First time only (if not logged in):
+TOKEN=$(curl -fsS -X POST http://127.0.0.1:3000/v1/identity | jq -r .token)
+spacetime login --token "$TOKEN"
+
+spacetime publish --server http://127.0.0.1:3000 -y --module-path /opt/cloudroom/selfhost/stdb-module cloudroom
 ```
 
 ---
@@ -163,7 +167,8 @@ bash selfhost/ops/build-all.sh --with-gui   # also builds headless Linux gui/app
 
 ## Strangler-Fig Roadmap
 
-- **Phase 1 (Complete)**: SpacetimeDB schema/reducers (`selfhost/stdb-module/`), pure-Rust Incus/LXD driver (`selfhost/lxc-driver/`), pure-Rust compatibility bridge (`selfhost/stdb-bridge/` → `/usr/local/bin/cloudroom-stdb-bridge`), zero-invasive live sync plugin (`selfhost/stdb-plugin/`), upstream copy-paste patch/scripts (`selfhost/patches/`, `selfhost/ops/`).
+- **Phase 1 (Complete)**: SpacetimeDB schema/reducers (`selfhost/stdb-module/`), pure-Rust LXD driver (`selfhost/lxc-driver/`), pure-Rust compatibility bridge (`selfhost/stdb-bridge/` → `/usr/local/bin/cloudroom-stdb-bridge`), zero-invasive live sync plugin (`selfhost/stdb-plugin/`), upstream copy-paste patch/scripts (`selfhost/patches/`, `selfhost/ops/`).
+- **Phase 2A (Complete)**: Consolidated `environment_row`, `queued_message`, `pending_interaction`, and `cloud_command` into SpacetimeDB (`17` tables total) with `selfhost/ops/consolidate-to-stdb.sh`, `selfhost/ops/action-graph.sh`, and pure blackbox LXD E2E (`selfhost/e2e/run-lxd-blackbox-e2e.sh`).
 - **Phase 2 (Optional)**: Point new external clients (CLI, custom dashboards, mobile shortcuts) straight at SpacetimeDB's live `project`, `thread_row`, `thread_event`, `sandbox`, and `automation_loop` tables.
 - **Phase 3 (Optional)**: Unshim individual UI panels onto SpacetimeDB subscriptions only where you want to own them, while keeping `core/` and `gui/` upstream-syncable.
 
@@ -171,9 +176,9 @@ bash selfhost/ops/build-all.sh --with-gui   # also builds headless Linux gui/app
 
 ## Verification Checklist
 
-1. **No TCP Incus/LXD socket**:
+1. **No TCP LXD socket**:
    ```bash
-   sudo incus config get core.https_address   # must be empty
+   lxc config get core.https_address   # must be empty
    ss -tlnp | grep ':8443' || echo "OK: 8443 closed"
    ```
 2. **SpacetimeDB bound strictly to loopback**:
@@ -189,7 +194,7 @@ bash selfhost/ops/build-all.sh --with-gui   # also builds headless Linux gui/app
    ```
 4. **Sandbox ACL isolation** (from a test clone on `cloudroom-sandbox`):
    - Outbound internet works: `curl -I https://example.com`
-   - Control-plane callback works: `curl -fsS http://10.244.0.1:9860/health`
+   - Control-plane callback works (via LXD `bind=instance` proxy): `curl -fsS http://127.0.0.1:9860/health`
    - SpacetimeDB blocked from sandboxes: `nc -zv -w2 10.244.0.1 3000` fails
    - Host gateway SSH/GUI blocked: `nc -zv -w2 10.244.0.1 22` and `nc -zv -w2 10.244.0.1 39886` fail
    - Sibling container & YunoHost bridge/LAN IPs blocked: `nc -zv -w2 <other-ip> 443` fails

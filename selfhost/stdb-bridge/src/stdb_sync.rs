@@ -50,6 +50,12 @@ fn map_store_err(err: StoreError) -> Response {
             conflict(e.to_string())
         }
         StoreError::InvalidState(e) => bad_request(e.to_string()),
+        StoreError::Remote { body, .. } if body.to_ascii_lowercase().contains("illegal transition") => {
+            conflict(body)
+        }
+        StoreError::Remote { body, .. } if body.to_ascii_lowercase().contains("invalid value") => {
+            bad_request(body)
+        }
         other => internal_error(other.to_string()),
     }
 }

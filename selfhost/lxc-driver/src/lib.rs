@@ -216,6 +216,7 @@ mod tests {
         CreateSandboxOptions {
             template: "cloudroom-base".to_owned(),
             core_port,
+            callback_port: Some(9860),
             core_env,
             profiles: vec!["default".to_owned()],
             memory_limit: Some("4GiB".to_owned()),

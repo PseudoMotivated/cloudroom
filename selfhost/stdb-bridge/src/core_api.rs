@@ -441,10 +441,10 @@ async fn handle_relay(
         match req.body(relayed_json.clone()).send().await {
             Ok(resp) => break resp,
             Err(err) => {
-                if attempt < max_retries && err.is_connect() {
+                if attempt < max_retries && !err.is_timeout() {
                     attempt += 1;
                     let delay_ms = (state.wake_retry_delay.as_millis() as u64 * attempt as u64)
-                        .min(1_000);
+                        .min(500);
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     continue;
                 }

@@ -100,15 +100,15 @@ pub fn sandbox_name_for_thread(thread_id: &str) -> String {
     }
     let slug = slug.trim_matches('-');
     let candidate = if slug.is_empty() {
-        "cr-sandbox".to_owned()
+        "room-sandbox".to_owned()
     } else {
-        format!("cr-{slug}")
+        format!("room-{slug}")
     };
-    if candidate.len() <= 63 {
+    if candidate.len() <= 62 {
         return candidate;
     }
     let hash = hex::encode(digest(&SHA256, thread_id.as_bytes()).as_ref());
-    let prefix = candidate[..54].trim_end_matches('-');
+    let prefix = candidate[..53].trim_end_matches('-');
     format!("{prefix}-{}", &hash[..8])
 }
 
@@ -361,10 +361,19 @@ async fn build_core_env(
     env.insert("CLOUDROOM_LISTEN".to_owned(), "127.0.0.1:9840".to_owned());
     env.insert("CLOUDROOM_STORE".to_owned(), store_id.to_owned());
     env.insert(
+        "CLOUDROOM_STATE_DIR".to_owned(),
+        "/var/lib/cloudroom/history".to_owned(),
+    );
+    env.insert(
+        "CLOUDROOM_ACCOUNT_HOME".to_owned(),
+        "/home/cloudroom-agent".to_owned(),
+    );
+    env.insert(
         "CLOUDROOM_API_URL".to_owned(),
         config.core_callback_url.clone(),
     );
     env.insert("CLOUDROOM_TOKEN".to_owned(), core_token.to_owned());
+    env.insert("CLOUDROOM_LOCAL_HISTORY".to_owned(), "1".to_owned());
     Ok(env)
 }
 
@@ -481,6 +490,7 @@ async fn ensure_sandbox_awake(
                 CreateSandboxOptions {
                     template: state.config.sandbox_template.clone(),
                     core_port,
+                    callback_port: Some(state.config.listen_port),
                     core_env,
                     profiles: state.config.sandbox_profiles.clone(),
                     memory_limit: Some(state.config.sandbox_memory_limit.clone()),

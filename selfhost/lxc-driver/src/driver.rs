@@ -642,6 +642,17 @@ impl SandboxDriver for LxcSandboxDriver {
                     "connect": format!("tcp:127.0.0.1:{CORE_PORT_INTERNAL}"),
                 }),
             );
+            if let Some(cb_port) = options.callback_port.filter(|&p| p > 0) {
+                devices.insert(
+                    "core-callback".to_owned(),
+                    json!({
+                        "type": "proxy",
+                        "bind": "instance",
+                        "listen": format!("tcp:127.0.0.1:{cb_port}"),
+                        "connect": format!("tcp:127.0.0.1:{cb_port}"),
+                    }),
+                );
+            }
             if options.attach_gpu {
                 devices.insert("gpu".to_owned(), json!({ "type": "gpu" }));
             }

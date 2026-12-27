@@ -50,8 +50,8 @@ impl AppState {
             started_at: Instant::now(),
             wake_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             relay_timeout: Duration::from_secs(30),
-            wake_retry_count: 10,
-            wake_retry_delay: Duration::from_millis(150),
+            wake_retry_count: 20,
+            wake_retry_delay: Duration::from_millis(300),
         }
     }
 }

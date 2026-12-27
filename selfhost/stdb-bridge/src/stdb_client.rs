@@ -347,6 +347,9 @@ pub fn parse_sats_bytes(value: &Value) -> Result<Vec<u8>, StoreError> {
             if let Some(hex_str) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
                 hex::decode(hex_str)
                     .map_err(|e| StoreError::Decode(format!("invalid hex bytes: {e}")))
+            } else if s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                hex::decode(s)
+                    .map_err(|e| StoreError::Decode(format!("invalid hex bytes: {e}")))
             } else {
                 BASE64_STANDARD
                     .decode(s)
@@ -379,15 +382,17 @@ fn parse_sql_rows(body: &Value) -> Result<Vec<HashMap<String, Value>>, StoreErro
         .pointer("/schema/elements")
         .and_then(Value::as_array)
         .ok_or_else(|| StoreError::Decode("missing schema.elements in SQL result".to_owned()))?;
-    let col_names: Vec<String> = elements
+    let col_specs: Vec<(String, Value)> = elements
         .iter()
         .enumerate()
         .map(|(idx, el)| {
             let raw = el.get("name").unwrap_or(&Value::Null);
-            parse_sats_opt(raw)
+            let name = parse_sats_opt(raw)
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("col_{idx}"))
+                .unwrap_or_else(|| format!("col_{idx}"));
+            let ty = el.get("algebraic_type").cloned().unwrap_or(Value::Null);
+            (name, ty)
         })
         .collect();
     let rows = first
@@ -400,14 +405,76 @@ fn parse_sql_rows(body: &Value) -> Result<Vec<HashMap<String, Value>>, StoreErro
         let cells = row
             .as_array()
             .ok_or_else(|| StoreError::Decode("expected SQL row to be an array".to_owned()))?;
-        let mut map = HashMap::with_capacity(col_names.len());
-        for (idx, name) in col_names.iter().enumerate() {
-            let val = cells.get(idx).cloned().unwrap_or(Value::Null);
+        let mut map = HashMap::with_capacity(col_specs.len());
+        for (idx, (name, ty)) in col_specs.iter().enumerate() {
+            let raw = cells.get(idx).cloned().unwrap_or(Value::Null);
+            let val = normalize_sats_sql_value(raw, ty);
             map.insert(name.clone(), val);
         }
         out.push(map);
     }
     Ok(out)
+}
+
+/// Convert SpacetimeDB 2.x HTTP SQL positional `[tag, payload]` sums and positional products
+/// into canonical named SATS-JSON objects using the `algebraic_type` returned alongside `rows`.
+fn normalize_sats_sql_value(val: Value, ty: &Value) -> Value {
+    let Some(ty_obj) = ty.as_object() else {
+        return val;
+    };
+    if let Some(sum) = ty_obj.get("Sum").and_then(Value::as_object)
+        && let Some(variants) = sum.get("variants").and_then(Value::as_array)
+        && let Some(pair) = val.as_array()
+        && pair.len() == 2
+        && let Some(tag) = pair[0].as_u64().and_then(|n| usize::try_from(n).ok())
+        && let Some(variant) = variants.get(tag)
+        && let Some(vname) = variant
+            .get("name")
+            .and_then(parse_sats_opt)
+            .and_then(Value::as_str)
+    {
+        let vty = variant.get("algebraic_type").unwrap_or(&Value::Null);
+        let payload = normalize_sats_sql_value(pair[1].clone(), vty);
+        let mut obj = Map::new();
+        obj.insert(vname.to_owned(), payload);
+        return Value::Object(obj);
+    }
+    if let Some(prod) = ty_obj.get("Product").and_then(Value::as_object)
+        && let Some(elems) = prod.get("elements").and_then(Value::as_array)
+        && !elems.is_empty()
+        && let Some(items) = val.as_array()
+    {
+        let all_named = elems
+            .iter()
+            .all(|e| e.get("name").and_then(parse_sats_opt).and_then(Value::as_str).is_some());
+        if all_named {
+            let mut obj = Map::new();
+            for (idx, elem) in elems.iter().enumerate() {
+                if let Some(fname) = elem
+                    .get("name")
+                    .and_then(parse_sats_opt)
+                    .and_then(Value::as_str)
+                {
+                    let ety = elem.get("algebraic_type").unwrap_or(&Value::Null);
+                    let raw_item = items.get(idx).cloned().unwrap_or(Value::Null);
+                    obj.insert(fname.to_owned(), normalize_sats_sql_value(raw_item, ety));
+                }
+            }
+            return Value::Object(obj);
+        }
+    }
+    if let Some(elem_ty) = ty_obj.get("Array")
+        && let Some(items) = val.as_array()
+    {
+        return Value::Array(
+            items
+                .iter()
+                .cloned()
+                .map(|item| normalize_sats_sql_value(item, elem_ty))
+                .collect(),
+        );
+    }
+    val
 }
 
 fn row_str(row: &HashMap<String, Value>, key: &str) -> Option<String> {

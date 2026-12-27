@@ -226,7 +226,7 @@ async fn dispatch_outbox_item(state: &AppState, item: &LoopOutboxItem) {
                     .await;
                 return;
             }
-            Err(err) if attempt + 1 < max_attempts && err.is_connect() => {
+            Err(err) if attempt + 1 < max_attempts && !err.is_timeout() => {
                 tokio::time::sleep(state.wake_retry_delay).await;
             }
             Err(err) => {

@@ -17,12 +17,12 @@ use crate::types::LxcBackendKind;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const DEFAULT_SOCKET_CANDIDATES: &[(LxcBackendKind, &str)] = &[
-    (LxcBackendKind::Incus, "/var/lib/incus/unix.socket"),
     (
         LxcBackendKind::Lxd,
         "/var/snap/lxd/common/lxd/unix.socket",
     ),
     (LxcBackendKind::Lxd, "/var/lib/lxd/unix.socket"),
+    (LxcBackendKind::Incus, "/var/lib/incus/unix.socket"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

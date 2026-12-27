@@ -8,7 +8,7 @@
 #   - cloudroom-gui.service (127.0.0.1:39886) exposed only inside tailnet via tailscale serve
 set -euo pipefail
 
-BACKEND="auto"
+BACKEND="lxd"
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SERVICE_USER="cloudroom-ctrl"
 CTRL_HOST="0.0.0.0"
@@ -34,7 +34,7 @@ usage() {
 Usage: setup-host.sh [options]
 
 Options:
-  --backend auto|incus|lxd     Container runtime CLI (default: auto, prefers incus)
+  --backend lxd                Container runtime CLI (default: lxd)
   --repo-root PATH             Path to cloudroom repo checkout (default: auto-detected)
   --service-user USER          Dedicated host user for SpacetimeDB, control-plane & GUI (default: cloudroom-ctrl)
   --ctrl-port PORT             Control-plane listen port (default: 9860)
@@ -208,7 +208,7 @@ if [ -z "$TAILNET_URL" ] && command -v tailscale >/dev/null; then
 fi
 APP_URL=${TAILNET_URL:-"http://127.0.0.1:${GUI_PORT}"}
 WEBSITE_URL="http://127.0.0.1:${CTRL_PORT}"
-CALLBACK_URL="http://${BRIDGE_GW}:${CTRL_PORT}/api/core"
+CALLBACK_URL="http://127.0.0.1:${CTRL_PORT}/api/core"
 
 # 5. Write protected env files idempotently (never rotate existing tokens on re-run).
 if [ "$DRY_RUN" = 1 ]; then
@@ -340,8 +340,9 @@ run systemctl enable --now spacetimedb.service
 run systemctl enable --now cloudroom-control-plane.service
 [ "$INSTALL_GUI" = 1 ] && run systemctl enable --now cloudroom-gui.service
 
-# 7. Optionally publish the SpacetimeDB control-plane module.
-PUBLISH_CMD=("$STDB_BIN" publish --server "$STDB_URL" "$STDB_DB" --project-path "$STDB_MODULE_PATH")
+# 7. Optionally publish the SpacetimeDB control-plane module using a persistent local identity
+#    (never --anonymous, which mints a throwaway identity and causes 403 Forbidden on future updates).
+PUBLISH_CMD=("$STDB_BIN" publish --server "$STDB_URL" -y --module-path "$STDB_MODULE_PATH" "$STDB_DB")
 if [ "$PUBLISH_STDB" = 1 ]; then
   if [ "$DRY_RUN" = 1 ]; then
     run "${PUBLISH_CMD[@]}"
@@ -354,6 +355,11 @@ if [ "$PUBLISH_STDB" = 1 ]; then
       fi
       sleep 1
     done
+    if ! "$STDB_BIN" login show >/dev/null 2>&1; then
+      echo "Minting persistent local SpacetimeDB owner identity..."
+      STDB_OWNER_TOKEN=$(curl -fsS -X POST "${STDB_URL}/v1/identity" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+      "$STDB_BIN" login --token "$STDB_OWNER_TOKEN"
+    fi
     echo "Publishing SpacetimeDB module '${STDB_DB}'..."
     "${PUBLISH_CMD[@]}"
   fi
@@ -379,8 +385,8 @@ Host setup complete.
   Runtime:       ${CLI} (Unix socket only; core.https_address unset / :8443 closed)
   Telemetry:     CLOUDROOM_TELEMETRY=false
 
-Publish or update the SpacetimeDB control-plane module:
-  spacetime publish --server ${STDB_URL} ${STDB_DB} --project-path ${STDB_MODULE_PATH}
+Publish or update the SpacetimeDB control-plane module (uses persistent local owner login):
+  spacetime publish --server ${STDB_URL} -y --module-path ${STDB_MODULE_PATH} ${STDB_DB}
 
 Install the zero-invasive SpacetimeDB sync plugin into Cloudroom GUI:
   room-cli plugin install ${REPO_ROOT}/selfhost/stdb-plugin --yes

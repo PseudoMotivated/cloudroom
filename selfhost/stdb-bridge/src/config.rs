@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LISTEN_PORT: u16 = 9860;
-pub const DEFAULT_CORE_CALLBACK_URL: &str = "http://10.244.0.1:9860/api/core";
+pub const DEFAULT_CORE_CALLBACK_URL: &str = "http://127.0.0.1:9860/api/core";
 pub const DEFAULT_ACCOUNT_EMAIL: &str = "selfhost@local.invalid";
 pub const DEFAULT_SANDBOX_TEMPLATE: &str = "cloudroom-sandbox";
 pub const DEFAULT_SANDBOX_MEMORY_LIMIT: &str = "8GiB";

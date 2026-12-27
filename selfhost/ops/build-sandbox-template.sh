@@ -4,7 +4,7 @@
 # Zero Docker. Core runs as unprivileged user "cloudroom"; agents run as "cloudroom-agent" without sudo.
 set -euo pipefail
 
-BACKEND="auto"
+BACKEND="lxd"
 NAME="cloudroom-sandbox"
 PROFILE="cloudroom-sandbox"
 IMAGE="images:ubuntu/24.04"
@@ -21,7 +21,7 @@ usage() {
 Usage: build-sandbox-template.sh [options]
 
 Options:
-  --backend auto|incus|lxd   Container runtime CLI (default: auto, prefers incus)
+  --backend lxd              Container runtime CLI (default: lxd)
   --name NAME                Golden template container name (default: cloudroom-sandbox)
   --profile NAME             LXC profile to attach (default: cloudroom-sandbox)
   --image REF                Base image reference (default: images:ubuntu/24.04)

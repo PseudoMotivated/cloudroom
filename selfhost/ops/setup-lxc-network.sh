@@ -13,7 +13,7 @@ POOL=""
 MEMORY_LIMIT="8GiB"
 CPU_LIMIT="4"
 PIDS_LIMIT="8192"
-BACKEND="auto"
+BACKEND="lxd"
 DRY_RUN=0
 
 usage() {
@@ -21,7 +21,7 @@ usage() {
 Usage: setup-lxc-network.sh [options]
 
 Options:
-  --backend auto|incus|lxd   Container runtime CLI (default: auto, prefers incus)
+  --backend lxd              Container runtime CLI (default: lxd)
   --bridge NAME              Bridge interface name (default: cloudroom-br0)
   --subnet CIDR              Bridge IPv4 address/prefix (default: 10.244.0.1/24)
   --acl NAME                 Network ACL name (default: cloudroom-sandbox-acl)
